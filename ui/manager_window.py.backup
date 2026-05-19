@@ -1,0 +1,1455 @@
+from __future__ import annotations
+
+import tkinter as tk
+import threading
+import shutil
+import zipfile
+from typing import Optional
+from pathlib import Path
+from datetime import datetime
+from time import perf_counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import customtkinter as ctk
+
+from app.auth_service import User
+from app.config import Config
+from app.db_client import DBClient
+from app.scheduler import Scheduler
+from app.hh_client import HHClient, HHApiError, TokenExpiredError
+from app.filters import candidate_passes, extract_candidate
+from ui.tab_parser import ParserTab
+from ui.tab_settings import SettingsTab
+from ui.tab_token import TokenTab
+from ui.tab_profile_modern import ProfileTabModern as ProfileTab
+from ui.tab_hiring_pipeline import HiringPipelineTab
+from ui.tab_analytics import AnalyticsTab
+from ui.vacancy_detail_window import VacancyDetailWindow
+from ui.modern_table import ModernTable
+
+
+class ManagerWindow:
+
+    def __init__(self, root: tk.Tk, user: User, config=None, logout_handler=None, parent_window=None):
+        self.root = root
+        self.user = user
+        self.config = config
+        self.logout_handler = logout_handler
+        self.parent_window = parent_window
+        self.current_tab = "main"
+        self.nav_buttons = {}
+        self._next_run_at = None
+        self._wait_countdown_seq = 0
+        self.notification_badge = None
+        self.unread_count = 0
+        self._after_ids: list = []  # Track after tasks for cleanup
+        self._is_logout_dialog_open = False  # Flag to prevent double logout dialog
+
+        if self.config is None:
+            from dataclasses import fields as dc_fields
+            _BASE_DIR = Path(__file__).resolve().parent.parent
+            _CONFIG_PATH = _BASE_DIR / "config.json"
+            _EXAMPLE_PATH = _BASE_DIR / "config.example.json"
+            cfg = Config.load(_EXAMPLE_PATH) if _EXAMPLE_PATH.exists() else Config()
+            if _CONFIG_PATH.exists():
+                actual = Config.load(_CONFIG_PATH)
+                cfg.filters = actual.filters
+                for f in dc_fields(cfg):
+                    if f.name == "filters":
+                        continue
+                    if getattr(actual, f.name):
+                        setattr(cfg, f.name, getattr(actual, f.name))
+            cfg.save(_CONFIG_PATH)
+            self.config = cfg
+
+        self.RESUME_DIR = Path(self.config.output_dir).expanduser()
+        self.RESUME_DIR.mkdir(parents=True, exist_ok=True)
+
+        self.db_client = DBClient(self.config.db)
+        if self.db_client.connect():
+            pass
+
+        self.scheduler = Scheduler(
+            scan_time=self.config.scan_time,
+            callback=self._run_cycle,
+            repeat_interval_minutes=self.config.repeat_interval_minutes,
+        )
+
+        ctk.set_appearance_mode("light")
+        ctk.set_default_color_theme("blue")
+
+        self._build_ui()
+        self._center_window()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_closing)
+
+        # Initial notification count update
+        after_id = self.root.after(500, self._update_notification_count)
+        self._after_ids.append(after_id)
+
+    def _build_ui(self) -> None:
+        self.root.title(f"HR Department - {self.user.full_name}")
+        self.root.geometry("1200x700")
+        self.root.resizable(True, True)
+        self._set_root_background("#eef2ff")
+
+        self.container = ctk.CTkFrame(self.root, fg_color="transparent", corner_radius=0)
+        self.container.pack(fill="both", expand=True)
+
+        self._build_sidebar(self.container)
+
+        self.main_area = ctk.CTkFrame(self.container, corner_radius=0, fg_color="#eef2ff")
+        self.main_area.pack(fill="both", expand=True)
+
+        self._build_header(self.main_area)
+        self._build_content_area(self.main_area)
+
+    def _set_root_background(self, color: str) -> None:
+        """Set root background for both CTk and classic Tk roots."""
+        try:
+            self.root.configure(fg_color=color)
+        except tk.TclError:
+            self.root.configure(bg=color)
+
+    def _build_sidebar(self, parent) -> None:
+        self.sidebar = ctk.CTkFrame(parent, width=236, corner_radius=0, fg_color="#312e81")
+        self.sidebar.place(x=0, y=0, relheight=1.0)
+        self.sidebar.pack_propagate(False)
+        self.sidebar_visible = False
+
+        inner = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        inner.pack(fill="both", expand=True, padx=0, pady=0)
+
+        brand_frame = ctk.CTkFrame(inner, fg_color="transparent")
+        brand_frame.pack(fill="x", padx=20, pady=(20, 0))
+
+        top_row = ctk.CTkFrame(brand_frame, fg_color="transparent")
+        top_row.pack(fill="x")
+
+        ctk.CTkLabel(top_row, text="HR", font=ctk.CTkFont(size=30, weight="bold"), text_color="#ffffff").pack(side="left")
+        ctk.CTkButton(
+            top_row, text="\u2715", command=self._toggle_sidebar,
+            width=32, height=32, font=ctk.CTkFont(size=16, weight="bold"),
+            corner_radius=8, fg_color="transparent", hover_color="#4338ca",
+            text_color="#c7d2fe", border_width=1, border_color="#4338ca"
+        ).pack(side="right")
+
+        ctk.CTkLabel(brand_frame, text="Department", font=ctk.CTkFont(size=14, weight="bold"), text_color="#c7d2fe").pack(anchor="w")
+        ctk.CTkLabel(
+            brand_frame,
+            text="Панель менеджера",
+            font=ctk.CTkFont(size=11),
+            text_color="#a5b4fc",
+        ).pack(anchor="w", pady=(4, 0))
+
+        sep = ctk.CTkCanvas(inner, width=184, height=1, bg="#312e81", highlightthickness=0, bd=0)
+        sep.pack(anchor="w", padx=20, pady=(20, 8))
+        sep.create_rectangle(0, 0, 184, 1, fill="#6366f1", outline="")
+
+        nav_frame = ctk.CTkFrame(inner, fg_color="transparent")
+        nav_frame.pack(fill="x", padx=8)
+
+        for key, label in [("parser", "Парсер"), ("vacancy_tasks", "Задачи от руководителя"), ("hiring_pipeline", "Воронка найма"), ("analytics", "Аналитика"), ("settings", "Настройки"), ("token", "Токен"), ("profile", "Профиль")]:
+            btn = ctk.CTkButton(
+                nav_frame, text=label, command=lambda k=key: self._switch_tab(k),
+                anchor="w", height=42, font=ctk.CTkFont(size=13, weight="bold"), corner_radius=10,
+                fg_color="transparent", hover_color="#4338ca", text_color="#c7d2fe"
+            )
+            btn.pack(fill="x", pady=3, padx=6)
+            self.nav_buttons[key] = btn
+
+        ctk.CTkLabel(inner, text=self.user.full_name, font=ctk.CTkFont(size=11), text_color="#818cf8").pack(side="bottom", anchor="w", padx=20, pady=(0, 20))
+
+        self.sidebar.place_forget()
+
+    def _toggle_sidebar(self):
+        if self.sidebar_visible:
+            self.sidebar.place_forget()
+            self.sidebar_visible = False
+        else:
+            self.sidebar.place(x=0, y=0, relheight=1.0)
+            self.sidebar.lift()
+            self.sidebar_visible = True
+
+    def _build_header(self, parent) -> None:
+        header = ctk.CTkFrame(parent, height=84, corner_radius=0, fg_color="#eef2ff")
+        header.pack(fill="x", padx=20, pady=(16, 8))
+        header.pack_propagate(False)
+
+        left = ctk.CTkFrame(header, fg_color="transparent")
+        left.pack(side="left", fill="y", padx=(0, 24), pady=6)
+
+        ctk.CTkButton(
+            left, text="\u2630", command=self._toggle_sidebar,
+            width=40, height=40, font=ctk.CTkFont(size=18, weight="bold"),
+            corner_radius=10, fg_color="#ffffff", hover_color="#e5e7eb",
+            text_color="#4f46e5"
+        ).pack(side="left", padx=(0, 12), pady=8)
+
+        title_block = ctk.CTkFrame(left, fg_color="transparent")
+        title_block.pack(side="left", fill="y", pady=(8, 4))
+        self.page_title = ctk.CTkLabel(title_block, text="Парсер", font=ctk.CTkFont(size=21, weight="bold"), text_color="#1e1b4b")
+        self.page_title.pack(anchor="w")
+        ctk.CTkLabel(
+            title_block,
+            text="Единая HR-панель управления",
+            font=ctk.CTkFont(size=12),
+            text_color="#6b7280",
+        ).pack(anchor="w")
+
+        right = ctk.CTkFrame(header, fg_color="#ffffff", corner_radius=14, border_width=1, border_color="#e5e7eb")
+        right.pack(side="right", padx=0, pady=6)
+        
+        # Notification button with badge
+        notification_frame = ctk.CTkFrame(right, fg_color="transparent", width=44, height=36)
+        notification_frame.pack(side="left", padx=(12, 8), pady=8)
+        notification_frame.pack_propagate(False)
+        
+        self.notification_btn = ctk.CTkButton(
+            notification_frame, text="\U0001F514", command=self._show_notifications,
+            width=44, height=36, font=ctk.CTkFont(size=16),
+            corner_radius=8, fg_color="#f0f2f5", hover_color="#e5e7eb",
+            text_color="#4f46e5"
+        )
+        self.notification_btn.pack(fill="both", expand=True)
+        
+        # Notification badge
+        self.notification_badge = ctk.CTkLabel(
+            notification_frame, text="0", font=ctk.CTkFont(size=10, weight="bold"),
+            fg_color="#ef4444", text_color="#ffffff", corner_radius=9,
+            width=18, height=18
+        )
+        self.notification_badge.place_forget()
+        
+        ctk.CTkLabel(right, text=self.user.full_name, font=ctk.CTkFont(size=12, weight="bold"), text_color="#4b5563").pack(side="left", padx=(0, 10), pady=8)
+        ctk.CTkButton(
+            right,
+            text="Выход",
+            command=self._handle_logout,
+            width=90,
+            height=34,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            corner_radius=10,
+            fg_color="#ef4444",
+            hover_color="#dc2626",
+            text_color="#ffffff"
+        ).pack(side="left", padx=(0, 12), pady=8)
+
+    def _build_content_area(self, parent) -> None:
+        self.content_frame = ctk.CTkScrollableFrame(parent, fg_color="#ffffff", corner_radius=16, border_width=1, border_color="#e5e7eb", label_text="")
+        self.content_frame.pack(fill="both", expand=True, padx=20, pady=(0, 20))
+
+        self.tab_frames = {}
+        self.tab_frames["parser"] = ctk.CTkFrame(self.content_frame, fg_color="transparent")
+        self.tab_frames["vacancy_tasks"] = ctk.CTkFrame(self.content_frame, fg_color="transparent")
+        self.tab_frames["hiring_pipeline"] = ctk.CTkFrame(self.content_frame, fg_color="transparent")
+        self.tab_frames["analytics"] = ctk.CTkFrame(self.content_frame, fg_color="transparent")
+        self.tab_frames["settings"] = ctk.CTkFrame(self.content_frame, fg_color="transparent")
+        self.tab_frames["token"] = ctk.CTkFrame(self.content_frame, fg_color="transparent")
+        self.tab_frames["profile"] = ctk.CTkFrame(self.content_frame, fg_color="transparent")
+
+        self._build_parser_tab(self.tab_frames["parser"])
+        self._build_vacancy_tasks_tab(self.tab_frames["vacancy_tasks"])
+        self._build_hiring_pipeline_tab(self.tab_frames["hiring_pipeline"])
+        self._build_analytics_tab(self.tab_frames["analytics"])
+        self._build_settings_tab(self.tab_frames["settings"])
+        self._build_token_tab(self.tab_frames["token"])
+        self._build_profile_tab(self.tab_frames["profile"])
+
+        if hasattr(self, "settings_tab"):
+            self.settings_tab.refresh(self.config)
+
+        self._switch_tab("parser")
+
+    def _build_vacancy_tasks_tab(self, parent):
+        from ui.ui_style_guide import ACCENT_PRIMARY, ACCENT_PRIMARY_DARK, BUTTON_HEIGHT, BUTTON_RADIUS, CONTROL_GAP, PAGE_PAD_X, TABLE_PAD_BOTTOM, DANGER_COLOR, apply_treeview_style
+        from tkinter import ttk, messagebox
+        import tkinter as tk
+
+        header = ctk.CTkFrame(parent, fg_color="transparent")
+        header.pack(fill="x", padx=PAGE_PAD_X, pady=(16, 12))
+
+        ctk.CTkLabel(header, text="Задачи от руководителя", font=ctk.CTkFont(size=15, weight="bold"), text_color="#1e1b4b").pack(side="left")
+
+        actions = ctk.CTkFrame(header, fg_color="transparent")
+        actions.pack(side="right")
+        ctk.CTkButton(
+            actions,
+            text="История",
+            command=self._show_archived_vacancies,
+            width=110,
+            height=BUTTON_HEIGHT,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            corner_radius=BUTTON_RADIUS,
+            fg_color="#f3f4f6",
+            hover_color="#e5e7eb",
+            text_color="#6b7280",
+        ).pack(side="left", padx=(0, CONTROL_GAP))
+        ctk.CTkButton(
+            actions,
+            text="Обновить",
+            command=self._load_vacancy_tasks_data,
+            width=110,
+            height=BUTTON_HEIGHT,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            corner_radius=BUTTON_RADIUS,
+            fg_color="#e5e7eb",
+            hover_color="#d1d5db",
+            text_color="#374151",
+        ).pack(side="left", padx=(0, CONTROL_GAP))
+        ctk.CTkButton(
+            actions,
+            text="Принять в работу",
+            command=self._accept_vacancy_task,
+            width=140,
+            height=BUTTON_HEIGHT,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            corner_radius=BUTTON_RADIUS,
+            fg_color=ACCENT_PRIMARY,
+            hover_color=ACCENT_PRIMARY_DARK,
+            text_color="#ffffff",
+        ).pack(side="left")
+
+        self._create_vacancy_tasks_table(parent)
+
+    def _create_vacancy_tasks_table(self, parent):
+        from ui.ui_style_guide import TABLE_PAD_BOTTOM
+
+        # Modern table container with card styling
+        table_container = ctk.CTkFrame(parent, fg_color="#ffffff", corner_radius=12)
+        table_container.pack(fill="both", expand=True, padx=16, pady=(0, TABLE_PAD_BOTTOM))
+        table_container.columnconfigure(0, weight=1)
+        table_container.rowconfigure(1, weight=1)
+
+        # Title
+        title_frame = ctk.CTkFrame(table_container, fg_color="transparent", corner_radius=0)
+        title_frame.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 8))
+        ctk.CTkLabel(
+            title_frame,
+            text="Заявки на обработку",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            text_color="#1e1b4b",
+            fg_color="transparent",
+        ).pack(side="left")
+
+        # Modern table with light theme styling
+        columns = [
+            {"key": "id", "header": "ID", "width": 50, "anchor": "center"},
+            {"key": "title", "header": "Название", "width": 200, "anchor": "w"},
+            {"key": "skills", "header": "Навыки", "width": 150, "anchor": "w"},
+            {"key": "experience", "header": "Стаж", "width": 100, "anchor": "center"},
+            {"key": "status", "header": "Статус", "width": 120, "anchor": "center"},
+            {"key": "supervisor_name", "header": "От руководителя", "width": 180, "anchor": "w"},
+            {"key": "created_at", "header": "Дата создания", "width": 140, "anchor": "center"},
+        ]
+
+        self.vacancy_tasks_table = ModernTable(
+            table_container,
+            columns=columns,
+            row_height=40,
+            on_double_click=self._on_vacancy_task_double_click_modern,
+        )
+        self.vacancy_tasks_table.grid(row=1, column=0, sticky="nsew", padx=16, pady=(8, 16))
+
+        self._load_vacancy_tasks_data()
+
+    def _load_vacancy_tasks_data(self):
+        from tkinter import messagebox
+
+        try:
+            self.vacancy_tasks_data = self.db_client.get_my_requests(self.user.id)
+
+            table_data = []
+            for request in self.vacancy_tasks_data:
+                created_at = request.get("created_at")
+                table_data.append({
+                    "id": request.get("id", ""),
+                    "title": request.get("title", ""),
+                    "skills": request.get("skills", ""),
+                    "experience": request.get("experience", ""),
+                    "status": request.get("status", ""),
+                    "supervisor_name": request.get("supervisor_name", ""),
+                    "created_at": created_at.strftime("%Y-%m-%d %H:%M") if created_at else "",
+                })
+
+            self.vacancy_tasks_table.set_data(table_data)
+        except Exception as e:
+            print(f"Error loading vacancy tasks: {e}")
+            self.vacancy_tasks_table.set_data([{
+                "id": "Ошибка",
+                "title": "Не удалось загрузить данные",
+                "skills": "",
+                "experience": "",
+                "status": "",
+                "supervisor_name": "",
+                "created_at": "",
+            }])
+
+    def _accept_vacancy_task(self):
+        from tkinter import messagebox
+
+        idx, row_data = self.vacancy_tasks_table.get_selected()
+        if idx is None:
+            messagebox.showwarning("Выбор задачи", "Выберите задачу из списка")
+            return
+
+        try:
+            request_id = int(row_data["id"])
+        except (TypeError, ValueError):
+            messagebox.showerror("Ошибка", "Не удалось получить ID задачи")
+            return
+
+        status = row_data["status"]
+        if status == "В работе" or status == "Опубликовано":
+            messagebox.showinfo("Информация", "Задача уже принята в работу")
+            return
+
+        # Get request data to find supervisor_id
+        request_data = None
+        for req in getattr(self, 'vacancy_tasks_data', []):
+            if req.get('id') == request_id:
+                request_data = req
+                break
+
+        if messagebox.askyesno("Принять задачу", "Принять эту задачу в работу?"):
+            if self.db_client.update_vacancy_request_status(request_id, "В работе", self.user.id):
+                # Send notification to supervisor
+                if request_data:
+                    supervisor_id = request_data.get('supervisor_id')
+                    request_title = request_data.get('title', 'Без названия')
+                    if supervisor_id:
+                        message = f"Заявка на вакансию принята в работу: {request_title}"
+                        self.db_client.create_notification(supervisor_id, message)
+
+                messagebox.showinfo("Готово", "Задача принята в работу")
+                self._load_vacancy_tasks_data()
+                self._update_notification_count()
+            else:
+                messagebox.showerror("Ошибка", "Не удалось принять задачу")
+
+    def _on_vacancy_task_double_click_modern(self, row_idx: int, row_data: dict) -> None:
+        """Handle double-click on vacancy task row - open detail window."""
+        try:
+            request_id = int(row_data["id"])
+        except (TypeError, ValueError):
+            return
+
+        request_data = None
+        for req in getattr(self, 'vacancy_tasks_data', []):
+            if req.get('id') == request_id:
+                request_data = req
+                break
+
+        if request_data:
+            VacancyDetailWindow(
+                self.root,
+                request_data=request_data,
+                on_accept=self._accept_vacancy_from_detail,
+                on_close=self._close_vacancy_from_detail,
+                refresh_callback=self._load_vacancy_tasks_data
+            )
+
+    def _accept_vacancy_from_detail(self, request_id: int) -> bool:
+        """Accept vacancy request from detail window."""
+        request_data = None
+        for req in getattr(self, 'vacancy_tasks_data', []):
+            if req.get('id') == request_id:
+                request_data = req
+                break
+
+        if self.db_client.update_vacancy_request_status(request_id, "В работе", self.user.id):
+            if request_data:
+                supervisor_id = request_data.get('supervisor_id')
+                request_title = request_data.get('title', 'Без названия')
+                if supervisor_id:
+                    message = f"Заявка на вакансию принята в работу: {request_title}"
+                    self.db_client.create_notification(supervisor_id, message)
+            self._update_notification_count()
+            return True
+        return False
+
+    def _close_vacancy_from_detail(self, request_id: int, manager_note: str) -> bool:
+        """Close vacancy request from detail window with optional note."""
+        request_data = None
+        for req in getattr(self, 'vacancy_tasks_data', []):
+            if req.get('id') == request_id:
+                request_data = req
+                break
+
+        if self.db_client.update_vacancy_request_status(request_id, "Закрыта", manager_note=manager_note):
+            if request_data:
+                supervisor_id = request_data.get('supervisor_id')
+                request_title = request_data.get('title', 'Без названия')
+                if supervisor_id:
+                    message = f"Вакансия закрыта: {request_title}"
+                    if manager_note:
+                        message += f"\nКомментарий: {manager_note}"
+                    self.db_client.create_notification(supervisor_id, message)
+            self._update_notification_count()
+            return True
+        return False
+
+    def _show_archived_vacancies(self):
+        """Show modal window with archived vacancy requests."""
+        from ui.ui_style_guide import TABLE_PAD_BOTTOM, apply_treeview_style
+        from tkinter import ttk
+        import tkinter as tk
+
+        dialog = ctk.CTkToplevel(self.root)
+        dialog.title("История заявок")
+        dialog.geometry("900x600")
+        dialog.resizable(True, True)
+        dialog.configure(fg_color="#ffffff")
+        dialog.transient()
+        dialog.grab_set()
+
+        dialog.update_idletasks()
+        x = (dialog.winfo_screenwidth() // 2) - (900 // 2)
+        y = (dialog.winfo_screenheight() // 2) - (600 // 2)
+        dialog.geometry(f"900x600+{x}+{y}")
+
+        # Header
+        header = ctk.CTkFrame(dialog, fg_color="transparent")
+        header.pack(fill="x", padx=20, pady=(16, 12))
+        ctk.CTkLabel(header, text="Архив закрытых заявок", font=ctk.CTkFont(size=16, weight="bold"), text_color="#1e1b4b").pack(side="left")
+
+        actions = ctk.CTkFrame(header, fg_color="transparent")
+        actions.pack(side="right")
+        ctk.CTkButton(
+            actions,
+            text="Обновить",
+            command=self._load_archived_data,
+            width=100,
+            height=32,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            corner_radius=8,
+            fg_color="#e5e7eb",
+            hover_color="#d1d5db",
+            text_color="#374151",
+        ).pack(side="left")
+        ctk.CTkButton(
+            actions,
+            text="Закрыть",
+            command=dialog.destroy,
+            width=100,
+            height=32,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            corner_radius=8,
+            fg_color="#f3f4f6",
+            hover_color="#e5e7eb",
+            text_color="#6b7280",
+        ).pack(side="left", padx=(8, 0))
+
+        # Modern table container
+        table_card = ctk.CTkFrame(dialog, fg_color="#ffffff", corner_radius=10, border_width=1, border_color="#e5e7eb")
+        table_card.pack(fill="both", expand=True, padx=20, pady=(0, 20))
+        table_card.columnconfigure(0, weight=1)
+        table_card.rowconfigure(0, weight=1)
+
+        columns = [
+            {"key": "id", "header": "ID", "width": 50, "anchor": "center"},
+            {"key": "title", "header": "Название", "width": 180, "anchor": "w"},
+            {"key": "skills", "header": "Навыки", "width": 120, "anchor": "w"},
+            {"key": "experience", "header": "Стаж", "width": 80, "anchor": "center"},
+            {"key": "supervisor_name", "header": "От руководителя", "width": 150, "anchor": "w"},
+            {"key": "manager_name", "header": "Менеджер", "width": 150, "anchor": "w"},
+            {"key": "closed_at", "header": "Дата закрытия", "width": 120, "anchor": "center"},
+        ]
+
+        self.archived_table = ModernTable(
+            table_card,
+            columns=columns,
+            header_color="#f0f2f5",
+            odd_row_color="#ffffff",
+            even_row_color="#f9fafb",
+            header_text_color="#1e1b4b",
+            row_text_color="#374151",
+            row_height=32,
+            fg_color="#ffffff",
+            on_double_click=self._on_archived_double_click_modern,
+        )
+        self.archived_table.grid(row=0, column=0, sticky="nsew", padx=15, pady=15)
+
+        self._load_archived_data()
+
+    def _on_archived_double_click_modern(self, row_idx: int, row_data: dict) -> None:
+        """Handle double-click on archived vacancy row."""
+        try:
+            request_id = int(row_data.get("id", 0))
+        except (TypeError, ValueError):
+            return
+
+        request_data = None
+        for req in getattr(self, '_archived_vacancies_data', []):
+            if req.get('id') == request_id:
+                request_data = req
+                break
+
+        if request_data:
+            # Find the dialog window from the widget hierarchy
+            widget = self.archived_table
+            dialog = None
+            while widget:
+                if isinstance(widget, ctk.CTkToplevel):
+                    dialog = widget
+                    break
+                widget = widget.master
+
+            VacancyDetailWindow(
+                dialog or self.root,
+                request_data=request_data,
+                refresh_callback=None,
+                is_archived=True
+            )
+
+    def _load_archived_data(self):
+        """Load archived vacancy data into the table."""
+        try:
+            self._archived_vacancies_data = self.db_client.get_archived_vacancy_requests(self.user.id)
+
+            table_data = []
+            for request in self._archived_vacancies_data:
+                closed_at = request.get("closed_at")
+                table_data.append({
+                    "id": request.get("id", ""),
+                    "title": request.get("title", ""),
+                    "skills": request.get("skills", ""),
+                    "experience": request.get("experience", ""),
+                    "supervisor_name": request.get("supervisor_name", ""),
+                    "manager_name": request.get("manager_name", ""),
+                    "closed_at": closed_at.strftime("%Y-%m-%d %H:%M") if closed_at else "",
+                })
+
+            self.archived_table.set_data(table_data)
+        except Exception as e:
+            print(f"Error loading archived data: {e}")
+            self.archived_table.set_data([{
+                "id": "Ошибка",
+                "title": "Не удалось загрузить данные",
+                "skills": "",
+                "experience": "",
+                "supervisor_name": "",
+                "manager_name": "",
+                "closed_at": "",
+            }])
+
+    def _build_parser_tab(self, parent):
+        legacy_frame = tk.Frame(parent, bg="#ffffff")
+        legacy_frame.pack(fill="both", expand=True)
+
+        self.parser_tab = ParserTab(
+            legacy_frame,
+            resume_dir=str(self.RESUME_DIR),
+            on_start=self._start,
+            on_stop=self._stop,
+        )
+
+    def _build_settings_tab(self, parent):
+        legacy_frame = tk.Frame(parent, bg="#ffffff")
+        legacy_frame.pack(fill="both", expand=True)
+
+        self.settings_tab = SettingsTab(
+            legacy_frame,
+            config=self.config,
+            on_save=self._on_settings_saved,
+        )
+
+    def _build_token_tab(self, parent):
+        legacy_frame = tk.Frame(parent, bg="#ffffff")
+        legacy_frame.pack(fill="both", expand=True)
+
+        self.token_tab = TokenTab(
+            legacy_frame,
+            config=self.config,
+            on_token_received=self._on_token_received,
+        )
+
+    def _build_hiring_pipeline_tab(self, parent):
+        legacy_frame = tk.Frame(parent, bg="#ffffff")
+        legacy_frame.pack(fill="both", expand=True)
+
+        self.hiring_pipeline_tab = HiringPipelineTab(
+            legacy_frame,
+            db_client=self.db_client,
+            user_id=self.user.id,
+            is_supervisor=getattr(self.user, 'is_supervisor', False),
+            on_notification_refresh=self._update_notification_count,
+        )
+
+    def _build_analytics_tab(self, parent):
+        legacy_frame = tk.Frame(parent, bg="#ffffff")
+        legacy_frame.pack(fill="both", expand=True)
+
+        self.analytics_tab = AnalyticsTab(
+            legacy_frame,
+            db_client=self.db_client,
+            user_id=self.user.id,
+            is_supervisor=getattr(self.user, 'is_supervisor', False),
+        )
+
+    def _build_profile_tab(self, parent):
+        legacy_frame = tk.Frame(parent, bg="#ffffff")
+        legacy_frame.pack(fill="both", expand=True)
+
+        self.profile_tab = ProfileTab(
+            legacy_frame,
+            user=self.user,
+            logout_callback=self.logout,
+            db_client=self.db_client,
+        )
+
+    def _switch_tab(self, tab_name):
+        self.current_tab = tab_name
+
+        for frame in self.tab_frames.values():
+            frame.pack_forget()
+
+        self.tab_frames[tab_name].pack(fill="both", expand=True)
+
+        if tab_name == "settings" and hasattr(self, "settings_tab"):
+            self.settings_tab.refresh(self.config)
+
+        for key, btn in self.nav_buttons.items():
+            if key == tab_name:
+                btn.configure(fg_color="#4f46e5", text_color="#ffffff")
+            else:
+                btn.configure(fg_color="transparent", text_color="#c7d2fe")
+
+        titles = {"parser": "Парсер", "vacancy_tasks": "Задачи от руководителя", "hiring_pipeline": "Воронка найма", "analytics": "Аналитика", "settings": "Настройки", "token": "Генерация токена", "profile": "Профиль"}
+        self.page_title.configure(text=titles.get(tab_name, ""))
+
+    def _center_window(self) -> None:
+        self.root.update_idletasks()
+        x = (self.root.winfo_screenwidth() // 2) - (1200 // 2)
+        y = (self.root.winfo_screenheight() // 2) - (700 // 2)
+        self.root.geometry(f"1200x700+{x}+{y}")
+
+    def _handle_logout(self, event=None):
+        """Handle logout request with protection against double dialog."""
+        if self._is_logout_dialog_open:
+            return
+        self._is_logout_dialog_open = True
+        self._show_logout_dialog()
+
+    def _show_logout_dialog(self):
+        dialog = ctk.CTkToplevel()
+        dialog.title("Подтверждение")
+        dialog.geometry("400x220")
+        dialog.resizable(False, False)
+        
+        # Reset flag when dialog is closed
+        def on_dialog_close():
+            self._is_logout_dialog_open = False
+            dialog.destroy()
+        
+        dialog.protocol("WM_DELETE_WINDOW", on_dialog_close)
+
+        dialog.update_idletasks()
+        x = (dialog.winfo_screenwidth() // 2) - (400 // 2)
+        y = (dialog.winfo_screenheight() // 2) - (220 // 2)
+        dialog.geometry(f"400x220+{x}+{y}")
+
+        container = ctk.CTkFrame(dialog, corner_radius=10)
+        container.pack(fill=tk.BOTH, expand=True, padx=20, pady=20)
+
+        title = ctk.CTkLabel(
+            container,
+            text="Подтверждение выхода",
+            font=ctk.CTkFont(size=16, weight="bold")
+        )
+        title.pack(pady=(20, 10))
+
+        message = ctk.CTkLabel(
+            container,
+            text="Выйти из аккаунта?",
+            font=ctk.CTkFont(size=13)
+        )
+        message.pack(pady=(0, 20))
+
+        button_frame = ctk.CTkFrame(container, fg_color="transparent")
+        button_frame.pack(pady=(0, 20))
+
+        confirm_btn = ctk.CTkButton(
+            button_frame,
+            text="Выйти",
+            command=lambda: self._confirm_logout(dialog),
+            width=130,
+            height=42,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            corner_radius=8,
+            fg_color=("#dc2626", "#b91c1c"),
+            hover_color=("#b91c1c", "#991b1b")
+        )
+        confirm_btn.pack(side=tk.LEFT, padx=10)
+
+        cancel_btn = ctk.CTkButton(
+            button_frame,
+            text="Отмена",
+            command=on_dialog_close,
+            width=130,
+            height=42,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            corner_radius=8
+        )
+        cancel_btn.pack(side=tk.LEFT, padx=10)
+
+    def _confirm_logout(self, dialog):
+        self._is_logout_dialog_open = False
+        dialog.destroy()
+        self._cleanup_and_logout()
+
+    def _cleanup_and_logout(self):
+        """Cancel all pending after tasks and perform logout."""
+        # Cancel all pending after tasks
+        for after_id in self._after_ids:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+        self._after_ids.clear()
+
+        # Stop scheduler
+        try:
+            if hasattr(self, 'scheduler'):
+                self.scheduler.stop()
+        except Exception:
+            pass
+
+        # Hide window before destroy
+        try:
+            self.root.withdraw()
+        except Exception:
+            pass
+
+        # Disconnect from database
+        try:
+            if hasattr(self, 'db_client'):
+                self.db_client.disconnect()
+        except Exception:
+            pass
+
+        # Navigate to parent window logout or perform own logout
+        if hasattr(self, 'parent_window') and self.parent_window:
+            try:
+                self.parent_window.logout()
+            except Exception as e:
+                print(f"Error in parent window logout: {e}")
+        else:
+            self._perform_logout()
+
+    def _perform_logout(self):
+        """Execute logout handler and destroy window."""
+        try:
+            if hasattr(self, 'logout_handler') and callable(self.logout_handler):
+                self.logout_handler()
+        except Exception as e:
+            print(f"Error in logout handler: {e}")
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def logout(self):
+        """Public logout method - delegates to cleanup."""
+        self._cleanup_and_logout()
+
+    def _on_closing(self):
+        try:
+            if hasattr(self, 'scheduler'):
+                self.scheduler.stop()
+            if hasattr(self, 'db_client'):
+                self.db_client.disconnect()
+        except Exception as e:
+            print(f"Error during shutdown: {e}")
+        finally:
+            if hasattr(self, 'logout_handler') and callable(self.logout_handler):
+                self.logout_handler()
+            else:
+                self.root.destroy()
+
+    def _update_notification_count(self) -> None:
+        """Update the unread notification count badge."""
+        try:
+            # Check if widget still exists before updating
+            if not self.root.winfo_exists():
+                return
+            self.unread_count = self.db_client.get_unread_count(self.user.id)
+            print(f"[DEBUG] _update_notification_count: user_id={self.user.id}, unread={self.unread_count}")
+            if self.unread_count > 0:
+                badge_text = "99+" if self.unread_count > 99 else str(self.unread_count)
+                if self.notification_badge.winfo_exists():
+                    self.notification_badge.configure(text=badge_text)
+                    self.notification_badge.place(relx=1.0, rely=0.0, x=3, y=-4, anchor="ne")
+                    self.notification_badge.lift()
+            else:
+                if self.notification_badge.winfo_exists():
+                    self.notification_badge.place_forget()
+        except Exception as e:
+            print(f"Error updating notification count: {e}")
+
+    def _show_notifications(self) -> None:
+        """Show notification modal with list of notifications."""
+        try:
+            notifications = self.db_client.get_notifications(self.user.id)
+            print(f"[DEBUG] _show_notifications: user_id={self.user.id}, count={len(notifications)}")
+            
+            dialog = ctk.CTkToplevel(self.root)
+            dialog.title("Уведомления")
+            dialog.geometry("500x400")
+            dialog.resizable(True, True)
+            dialog.configure(fg_color="#ffffff")
+            dialog.transient()
+            dialog.grab_set()
+            
+            # Center the dialog
+            dialog.update_idletasks()
+            x = (dialog.winfo_screenwidth() // 2) - (500 // 2)
+            y = (dialog.winfo_screenheight() // 2) - (400 // 2)
+            dialog.geometry(f"500x400+{x}+{y}")
+            
+            # Content frame with scroll
+            content_frame = ctk.CTkFrame(dialog, fg_color="#f9fafb")
+            content_frame.pack(fill="both", expand=True)
+            
+            # Scrollable frame
+            scroll_frame = ctk.CTkScrollableFrame(
+                content_frame, fg_color="transparent", corner_radius=0
+            )
+            scroll_frame.pack(fill="both", expand=True, padx=16, pady=16)
+            
+            if not notifications:
+                ctk.CTkLabel(
+                    scroll_frame, text="Нет уведомлений",
+                    font=ctk.CTkFont(size=14), text_color="#6b7280"
+                ).pack(pady=40)
+            else:
+                for notif in notifications:
+                    notif_frame = ctk.CTkFrame(
+                        scroll_frame, fg_color="#ffffff", corner_radius=8,
+                        border_width=1, border_color="#e5e7eb"
+                    )
+                    notif_frame.pack(fill="x", pady=8)
+                    
+                    # Read/unread indicator
+                    bg_color = "#f0f9ff" if not notif['is_read'] else "#ffffff"
+                    notif_frame.configure(fg_color=bg_color)
+                    
+                    # Content row with message and delete button
+                    content_row = ctk.CTkFrame(notif_frame, fg_color="transparent")
+                    content_row.pack(fill="x", padx=12, pady=(10, 5))
+                    
+                    # Message
+                    message_label = ctk.CTkLabel(
+                        content_row, text=notif['message'],
+                        font=ctk.CTkFont(size=12), text_color="#1f2937",
+                        wraplength=380, anchor="w"
+                    )
+                    message_label.pack(side="left", fill="x", expand=True)
+                    
+                    # Delete button
+                    delete_btn = ctk.CTkButton(
+                        content_row,
+                        text="✕",
+                        width=28,
+                        height=28,
+                        font=ctk.CTkFont(size=14, weight="bold"),
+                        corner_radius=6,
+                        fg_color="#ef4444",
+                        hover_color="#dc2626",
+                        text_color="#ffffff",
+                        border_width=0,
+                    )
+                    delete_btn.pack(side="right", padx=(8, 0))
+                    
+                    # Timestamp row
+                    from datetime import datetime
+                    created_str = ""
+                    if notif.get('created_at'):
+                        try:
+                            dt = datetime.fromisoformat(str(notif['created_at']).replace('T', ' '))
+                            created_str = dt.strftime("%d.%m.%Y %H:%M")
+                        except:
+                            created_str = str(notif['created_at'])
+                    
+                    time_label = ctk.CTkLabel(
+                        notif_frame, text=created_str,
+                        font=ctk.CTkFont(size=10), text_color="#9ca3af"
+                    )
+                    time_label.pack(anchor="w", padx=12, pady=(0, 10))
+                    
+                    # Click handler to mark as read
+                    def on_click(event, n_id=notif['id'], is_read=notif['is_read'], frame=notif_frame):
+                        if not is_read:
+                            self.db_client.mark_notification_read(n_id)
+                            self._update_notification_count()
+                            # Update UI without closing dialog
+                            frame.configure(fg_color="#ffffff")
+                    
+                    # Delete handler - removes notification without recreating dialog
+                    def on_delete(n_id=notif['id'], frame=notif_frame):
+                        if self.db_client.delete_notification(n_id):
+                            self._update_notification_count()
+                            # Remove just this notification frame from UI
+                            frame.destroy()
+                            # Check if no notifications left, show empty message
+                            remaining = [c for c in scroll_frame.winfo_children() if c.winfo_exists()]
+                            if not remaining:
+                                ctk.CTkLabel(
+                                    scroll_frame, text="Нет уведомлений",
+                                    font=ctk.CTkFont(size=14), text_color="#6b7280"
+                                ).pack(pady=40)
+                    
+                    delete_btn.configure(command=on_delete)
+                    
+                    notif_frame.bind("<Button-1>", on_click)
+                    message_label.bind("<Button-1>", on_click)
+                    time_label.bind("<Button-1>", on_click)
+            
+            # Refresh count after showing
+            self._update_notification_count()
+            
+        except Exception as e:
+            print(f"Error showing notifications: {e}")
+
+    def show(self) -> None:
+        self.root.deiconify()
+
+    def hide(self) -> None:
+        self.root.withdraw()
+
+    def _start(self) -> None:
+        self.scheduler.start()
+        self.parser_tab.set_running(True)
+        self._ui_set_wait_countdown("расчет...")
+        self._log("Парсер запущен")
+
+    def _stop(self) -> None:
+        self.scheduler.stop()
+        self._next_run_at = None
+        self._ui_set_wait_countdown("--:--:--")
+        self.parser_tab.set_running(False)
+        self._log("Парсер остановлен")
+
+    def _run_cycle(self) -> None:
+        cycle_started = perf_counter()
+        self._ui_reset_progress()
+        self._ui_set_phase("Получение вакансий")
+        self._log("Начало цикла сбора откликов...")
+        client = HHClient(
+            self.config.hh_token,
+            self.config.employer_id,
+            self.config.app_name,
+            debug_mode=self.config.debug_mode,
+        )
+
+        try:
+            vacancies = client.get_vacancies()
+        except TokenExpiredError:
+            if self._try_refresh(client):
+                vacancies = client.get_vacancies()
+            else:
+                self._log("Токен истёк. Обновите токен во вкладке «Генерация токена».", "ERROR")
+                self._start_wait_countdown()
+                return
+        except HHApiError as e:
+            self._log(f"Ошибка API при получении вакансий: {e}", "ERROR")
+            self._ui_set_phase("Ошибка при получении вакансий")
+            self._start_wait_countdown()
+            return
+
+        self._log(f"Найдено активных вакансий: {len(vacancies)}")
+        self._ui_set_vacancy_progress(0, len(vacancies))
+        self._ui_set_phase("Обработка вакансий и откликов")
+
+        cycle_resume_paths: dict[str, Path] = {}
+        new_pdfs: list[Path] = []
+        cycle_lock = threading.Lock()
+        pdfs_lock = threading.Lock()
+        stat_lock = threading.Lock()
+        stats = {
+            "vacancies_done": 0,
+            "responses_expected": 0,
+            "responses_total": 0,
+            "responses_processed": 0,
+            "targets_total": 0,
+            "targets_done": 0,
+            "downloaded": 0,
+            "output_files": 0,
+            "duplicates": 0,
+            "filtered": 0,
+            "download_errors": 0,
+            "db_saved": 0,
+        }
+
+        def update_resume_progress() -> None:
+            with stat_lock:
+                done = stats["responses_processed"]
+                total = stats["responses_expected"]
+                output_files = stats["output_files"]
+            self._ui_set_resume_progress(done, total, output_files)
+
+        def process_vacancy(vacancy: dict) -> None:
+            if self.scheduler.stop_requested:
+                return
+            v_id, v_name = vacancy["id"], vacancy["name"]
+            self._log(f"Вакансия: {v_name}")
+
+            v_client = HHClient(
+                self.config.hh_token,
+                self.config.employer_id,
+                self.config.app_name,
+                debug_mode=self.config.debug_mode,
+            )
+            try:
+                items, response_ids, found_total = v_client.get_responses(v_id)
+                with stat_lock:
+                    stats["responses_expected"] += found_total
+                    stats["responses_total"] += len(items)
+                update_resume_progress()
+            except TokenExpiredError:
+                if self._try_refresh(v_client):
+                    items, response_ids, found_total = v_client.get_responses(v_id)
+                    with stat_lock:
+                        stats["responses_expected"] += found_total
+                        stats["responses_total"] += len(items)
+                    update_resume_progress()
+                else:
+                    self._log("Токен истёк — прерываю обработку вакансий", "ERROR")
+                    return
+            except HHApiError as e:
+                self._log(f"  Ошибка откликов [{v_name}]: {e}", "ERROR")
+                return
+
+            def is_unread(item: dict) -> bool:
+                return item.get("has_updates") is True
+
+            response_ids = [
+                str(item.get("id"))
+                for item in items
+                if item.get("id") and is_unread(item)
+            ]
+
+            unread_items = [item for item in items if is_unread(item)]
+            process_viewed = bool(self.config.filters.download_viewed_vacancies)
+            selected_items = items if process_viewed else unread_items
+
+            try:
+                v_client.view_responses(items)
+                v_client.mark_read(response_ids)
+            except TokenExpiredError:
+                if self._try_refresh(v_client):
+                    v_client.view_responses(items)
+                    v_client.mark_read(response_ids)
+                else:
+                    self._log("Токен истёк — прерываю обработку вакансий", "ERROR")
+                    return
+            except HHApiError as e:
+                self._log(f"  Ошибка отметки read [{v_name}]: {e}", "WARNING")
+
+            def process_item(item: dict) -> None:
+                if self.scheduler.stop_requested:
+                    return
+
+                with stat_lock:
+                    stats["responses_processed"] += 1
+
+                resume = item.get("resume", {})
+                if not candidate_passes(resume, self.config.filters):
+                    with stat_lock:
+                        stats["filtered"] += 1
+                    if stats["responses_processed"] % 10 == 0:
+                        update_resume_progress()
+                    return
+
+                try:
+                    saved = self.db_client.add_candidate_from_resume(item, resume)
+                    if saved:
+                        with stat_lock:
+                            stats["db_saved"] += 1
+                    else:
+                        self._log(f"  Не удалось сохранить кандидата в БД (возможно, уже существует)", "WARNING")
+                except Exception as e:
+                    self._log(f"  Ошибка сохранения кандидата в БД: {e}", "WARNING")
+
+                candidate = extract_candidate(resume, v_id, v_name)
+                resume_id = str(candidate.get("resume_id") or "")
+
+                with stat_lock:
+                    stats["targets_total"] += 1
+
+                with cycle_lock:
+                    is_duplicate_resume = (
+                        bool(resume_id)
+                        and (resume_id in cycle_resume_paths)
+                    )
+                    if is_duplicate_resume:
+                        source_pdf = cycle_resume_paths.get(resume_id)
+                    else:
+                        source_pdf = None
+
+                if is_duplicate_resume:
+                    copied_path = self._copy_pdf_for_vacancy(candidate, source_pdf)
+                    if copied_path:
+                        with pdfs_lock:
+                            new_pdfs.append(copied_path)
+                        with stat_lock:
+                            stats["output_files"] += 1
+                            stats["duplicates"] += 1
+                            stats["targets_done"] += 1
+                    update_resume_progress()
+                    return
+
+                pdf_path = self._download_pdf(v_client, candidate)
+                if pdf_path:
+                    with cycle_lock:
+                        if resume_id:
+                            cycle_resume_paths[resume_id] = pdf_path
+                    with pdfs_lock:
+                        new_pdfs.append(pdf_path)
+                    with stat_lock:
+                        stats["downloaded"] += 1
+                        stats["output_files"] += 1
+                        stats["targets_done"] += 1
+                        downloaded_now = stats["downloaded"]
+                        total_now = stats["targets_total"]
+                    if downloaded_now % 10 == 0:
+                        self._log(f"Прогресс скачивания: {downloaded_now}/{total_now}")
+                else:
+                    with stat_lock:
+                        stats["download_errors"] += 1
+                        stats["targets_done"] += 1
+                update_resume_progress()
+
+            with ThreadPoolExecutor(max_workers=8) as item_pool:
+                item_futures = [item_pool.submit(process_item, item) for item in selected_items]
+                for future in as_completed(item_futures):
+                    if self.scheduler.stop_requested:
+                        break
+                    try:
+                        future.result()
+                    except TokenExpiredError:
+                        self._log(f"  Токен истёк при обработке отклика [{v_name}]", "WARNING")
+                    except HHApiError as e:
+                        self._log(f"  Ошибка API при обработке отклика [{v_name}]: {e}", "WARNING")
+                    except Exception as e:
+                        self._log(f"  Ошибка обработки отклика [{v_name}]: {e}", "WARNING")
+
+            with stat_lock:
+                stats["vacancies_done"] += 1
+                vacancies_done = stats["vacancies_done"]
+            self._ui_set_vacancy_progress(vacancies_done, len(vacancies))
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = {pool.submit(process_vacancy, v): v for v in vacancies}
+            for future in as_completed(futures):
+                if self.scheduler.stop_requested:
+                    break
+                try:
+                    future.result()
+                except Exception as e:
+                    v_name = futures[future].get("name", "?")
+                    self._log(f"Ошибка в потоке [{v_name}]: {e}", "ERROR")
+
+        if new_pdfs:
+            self._archive_and_cleanup(new_pdfs)
+
+        self._ui_set_phase("Финализация цикла")
+        if new_pdfs:
+            self._log(f"Новых резюме: {len(new_pdfs)}")
+        else:
+            self._log("Новых подходящих кандидатов нет")
+
+        elapsed = perf_counter() - cycle_started
+        with stat_lock:
+            summary = (
+                f"Цикл завершён за {elapsed:.1f} с · "
+                f"вакансий: {len(vacancies)}, откликов: {stats['responses_total']}, "
+                f"к обработке: {stats['targets_total']}, файлов в архив: {stats['output_files']}, "
+                f"сохранено в БД: {stats['db_saved']}, "
+                f"отфильтровано: {stats['filtered']}, ошибок скачивания: {stats['download_errors']}"
+            )
+        self._ui_set_phase("Цикл завершён")
+        self._log(summary)
+        self._start_wait_countdown()
+
+    def _try_refresh(self, client: HHClient) -> bool:
+        try:
+            new_token = client.refresh_token()
+            if new_token:
+                self.config.hh_token = new_token
+                # Сохраняем в тот же файл, откуда загружали
+                _BASE_DIR = Path(__file__).resolve().parent.parent
+                _CONFIG_PATH = _BASE_DIR / "config.json"
+                self.config.save(_CONFIG_PATH)
+                self.token_tab.update_token_display(new_token)
+                self._log("Токен обновлён автоматически")
+                return True
+        except Exception as e:
+            self._log(f"Не удалось обновить токен: {e}", "ERROR")
+        return False
+
+    def _ui_reset_progress(self) -> None:
+        def _update():
+            if hasattr(self, "parser_tab") and self.parser_tab.winfo_exists():
+                self.parser_tab.reset_progress()
+
+        self.root.after_idle(_update)
+
+    def _ui_set_phase(self, text: str) -> None:
+        def _update() -> None:
+            if hasattr(self, "parser_tab") and self.parser_tab.winfo_exists():
+                self.parser_tab.set_phase(text)
+
+        self.root.after_idle(_update)
+
+    def _ui_set_vacancy_progress(self, done: int, total: int) -> None:
+        def _update() -> None:
+            if hasattr(self, "parser_tab") and self.parser_tab.winfo_exists():
+                self.parser_tab.set_vacancy_progress(done, total)
+
+        self.root.after_idle(_update)
+
+    def _ui_set_resume_progress(self, done: int, total: int, downloaded: int) -> None:
+        def _update() -> None:
+            if hasattr(self, "parser_tab") and self.parser_tab.winfo_exists():
+                self.parser_tab.set_resume_progress(done, total, downloaded)
+
+        self.root.after_idle(_update)
+
+    def _ui_set_wait_countdown(self, text: str) -> None:
+        def _update() -> None:
+            if hasattr(self, "parser_tab") and self.parser_tab.winfo_exists():
+                self.parser_tab.set_wait_countdown(text)
+
+        self.root.after_idle(_update)
+
+    def _start_wait_countdown(self) -> None:
+        self._wait_countdown_seq += 1
+        if not self.scheduler.running:
+            self._next_run_at = None
+            self._ui_set_wait_countdown("--:--:--")
+            return
+        self._next_run_at = self._calc_next_run_at()
+        self._tick_wait_countdown(self._wait_countdown_seq)
+
+    def _tick_wait_countdown(self, seq: int) -> None:
+        if seq != self._wait_countdown_seq or not self._next_run_at:
+            return
+
+        try:
+            if not hasattr(self, "root") or not self.root.winfo_exists():
+                return
+        except:
+            return
+
+        remaining = (self._next_run_at - datetime.now()).total_seconds()
+        if remaining <= 0:
+            self._ui_set_wait_countdown("запуск...")
+            return
+
+        hours = int(remaining // 3600)
+        minutes = int((remaining % 3600) // 60)
+        seconds = int(remaining % 60)
+        text = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+        self._ui_set_wait_countdown(text)
+
+        after_id = self.root.after(1000, lambda: self._tick_wait_countdown(seq))
+        self._after_ids.append(after_id)
+
+    def _calc_next_run_at(self):
+        return self.scheduler.calc_next_run_at()
+
+    def _log(self, message: str, level: str = "INFO") -> None:
+        from datetime import datetime
+        import logging
+        logger = logging.getLogger(__name__)
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        line = f"[{timestamp}] {message}"
+        getattr(logger, level.lower(), logger.info)(message)
+
+        def _update():
+            if hasattr(self, "parser_tab") and self.parser_tab.winfo_exists():
+                self.parser_tab.append_log(line)
+
+        self.root.after_idle(_update)
+
+    def _on_settings_saved(self, config: Config) -> None:
+        self.config = config
+        # Сохраняем в тот же файл, откуда загружали
+        _BASE_DIR = Path(__file__).resolve().parent.parent
+        _CONFIG_PATH = _BASE_DIR / "config.json"
+        self.config.save(_CONFIG_PATH)
+        
+        # Обновляем компоненты, использующие настройки
+        self.scheduler.scan_time = config.scan_time
+        self.scheduler.repeat_interval_minutes = config.repeat_interval_minutes
+        self.RESUME_DIR = Path(config.output_dir).expanduser()
+        self.RESUME_DIR.mkdir(parents=True, exist_ok=True)
+        
+        # Обновляем parser_tab для синхронизации UI
+        if hasattr(self, 'parser_tab'):
+            self.parser_tab.set_resume_dir(str(self.RESUME_DIR))
+        
+        self._log("Настройки сохранены и применены")
+
+    def _on_token_received(self, token: str) -> None:
+        self.config.hh_token = token
+        # Сохраняем в тот же файл, откуда загружали
+        _BASE_DIR = Path(__file__).resolve().parent.parent
+        _CONFIG_PATH = _BASE_DIR / "config.json"
+        self.config.save(_CONFIG_PATH)
+        self._log("Токен сохранён")
+
+    def _download_pdf(self, client: HHClient, candidate: dict) -> Path | None:
+        resume = candidate["resume_data"]
+        safe_name = self._safe(candidate["ФИО"][:50])
+        filename = f"{safe_name}_{candidate['resume_id']}.pdf"
+        dest = self.RESUME_DIR / self._safe(candidate["vacancy_name"])
+        try:
+            path = client.download_pdf(
+                resume, dest, filename,
+                stop_check=lambda: self.scheduler.stop_requested,
+            )
+            return path
+        except HHApiError as e:
+            self._log(f"  Ошибка скачивания {candidate['ФИО']}: {e}", "ERROR")
+            return None
+
+    def _copy_pdf_for_vacancy(self, candidate: dict, source_pdf: Path | None) -> Path | None:
+        if not source_pdf or not source_pdf.exists():
+            return None
+        safe_name = self._safe(candidate["ФИО"][:50])
+        filename = f"{safe_name}_{candidate['resume_id']}.pdf"
+        dest_dir = self.RESUME_DIR / self._safe(candidate["vacancy_name"])
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = dest_dir / filename
+        if dest_path.exists():
+            return dest_path
+        shutil.copy2(source_pdf, dest_path)
+        return dest_path
+
+    def _archive_and_cleanup(self, new_pdfs: list[Path]) -> None:
+        archive_path = self.RESUME_DIR / "resumes.zip"
+        vacancy_dirs: set[Path] = {
+            p.parent for p in new_pdfs if p.parent != self.RESUME_DIR
+        }
+
+        with zipfile.ZipFile(archive_path, "a", zipfile.ZIP_DEFLATED) as zf:
+            for pdf_path in new_pdfs:
+                arcname = pdf_path.name
+                if pdf_path.parent != self.RESUME_DIR:
+                    arcname = f"{pdf_path.parent.name}/{pdf_path.name}"
+                zf.write(pdf_path, arcname)
+
+        for pdf_path in new_pdfs:
+            pdf_path.unlink(missing_ok=True)
+        for vdir in vacancy_dirs:
+            if vdir.exists():
+                try:
+                    vdir.rmdir()
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _safe(name: str) -> str:
+        for ch in r'<>:"|?*\/':
+            name = name.replace(ch, "_")
+        return name[:100].strip()

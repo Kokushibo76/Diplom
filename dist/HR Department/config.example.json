@@ -1,0 +1,25 @@
+﻿{
+    "employer_id":  "12490660",
+    "hh_token":  "USERRQH9AJ3P2SUMFB8NJQJ52ETPR5111SJ7Q9G7GP3SA8DNBH90T9NVM8F6BAID",
+    "refresh_token":  "",
+    "client_id":  "QMJ6ATCMA1B149LG6OAEDDRNUPJULSU36737RGM3L6I4293HH7NHJ8P1DP9M46NV",
+    "client_secret":  "Q2V3I0OUJUI74VH10Q33M19N4VCTVP74UAILPF56101N12K87R1RI3EKAC5NHV4G",
+    "redirect_uri":  "https://corpkometa.ru/",
+    "app_name":  "HR_Parcer",
+    "output_dir":  "C:\\Users\\user\\Desktop\\Resume",
+    "scan_time":  "14:00",
+    "repeat_interval_minutes":  0,
+    "debug_mode":  false,
+    "filters":  {
+                    "cities":  [
+                                   "РњРѕСЃРєРІР°"
+                               ],
+                    "work_formats":  [
+                                         "РќР° РјРµСЃС‚Рµ СЂР°Р±РѕС‚РѕРґР°С‚РµР»СЏ"
+                                     ],
+                    "employment_types":  [
+                                             "РџРѕР»РЅР°СЏ Р·Р°РЅСЏС‚РѕСЃС‚СЊ"
+                                         ],
+                    "download_viewed_vacancies":  false
+                }
+}

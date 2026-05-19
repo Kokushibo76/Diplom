@@ -1,0 +1,28 @@
+# Установка: pip install -r requirements.txt
+
+# --- HTTP-клиент (API hh.ru) ---
+requests>=2.28.0
+urllib3>=2.0.0
+certifi>=2024.0.0
+charset-normalizer>=3.0.0
+idna>=3.0.0
+
+# --- Интерфейс (Tkinter) ---
+customtkinter>=5.2.0
+darkdetect>=0.8.0
+packaging>=23.0
+tkinterdnd2>=0.3.0
+
+# --- PostgreSQL ---
+psycopg2-binary>=2.9.0
+
+# --- Аналитика и экспорт PDF ---
+pandas>=2.0.0
+numpy>=1.24.0
+python-dateutil>=2.8.0
+pytz>=2024.1
+tzdata>=2024.1
+reportlab>=4.0.0
+
+# --- Сборка .exe (build.bat) ---
+pyinstaller>=6.0.0

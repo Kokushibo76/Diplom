@@ -1,0 +1,37 @@
+{
+  "employer_id": "12490660",
+  "hh_token": "USERRLF0P9VRJRD6VJE2P5BBNB1LQD8BDF22B2S43F11LBCM8GSMBNKGA9GO6ORM",
+  "refresh_token": "USERN9IFIJFU991TLSABCVANQ79OR61L38CQO27PC1B19023TJS8HA12L391EH7K",
+  "client_id": "QMJ6ATCMA1B149LG6OAEDDRNUPJULSU36737RGM3L6I4293HH7NHJ8P1DP9M46NV",
+  "client_secret": "Q2V3I0OUJUI74VH10Q33M19N4VCTVP74UAILPF56101N12K87R1RI3EKAC5NHV4G",
+  "redirect_uri": "https://corpkometa.ru/",
+  "app_name": "HR_Parcer",
+  "output_dir": "~/Desktop/Resume",
+  "scan_time": "14:00",
+  "repeat_interval_minutes": 0,
+  "debug_mode": true,
+  "filters": {
+    "cities": [
+      "Москва",
+      "Санкт-Петербург"
+    ],
+    "work_formats": [],
+    "employment_types": [],
+    "download_viewed_vacancies": true
+  },
+  "smtp": {
+    "enabled": false,
+    "email_from": "",
+    "email_pass": "",
+    "email_to": "",
+    "smtp_server": "smtp.gmail.com",
+    "smtp_port": 587
+  },
+  "db": {
+    "host": "localhost",
+    "port": 5432,
+    "database": "hr_department",
+    "user": "postgres",
+    "password": "1"
+  }
+}

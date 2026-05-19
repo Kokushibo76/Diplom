@@ -1,0 +1,1029 @@
+from __future__ import annotations
+
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+from datetime import datetime, timedelta
+from typing import Optional, Dict, Any, List
+import customtkinter as ctk
+import pandas as pd
+from reportlab.lib.pagesizes import A4
+from reportlab.lib import colors
+from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib.units import inch
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+
+from ui.rounded_button import RoundedButton
+from ui.ui_style_guide import (
+    ACCENT_PRIMARY_DARK,
+    BORDER_COLOR,
+    BUTTON_HEIGHT,
+    BUTTON_RADIUS,
+    CARD_BG,
+    CONTROL_GAP,
+    FONT_BUTTON,
+    FONT_PAGE_TITLE,
+    PAGE_PAD_X,
+    PAGE_PAD_Y,
+    SECTION_PAD_X,
+    SECTION_PAD_Y,
+    SURFACE_BG,
+    TABLE_PAD_BOTTOM,
+    TEXT_SECONDARY,
+    apply_treeview_style,
+)
+
+
+class AnalyticsTab:
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        db_client,
+        user_id: int,
+        is_supervisor: bool = False,
+    ):
+        self.db_client = db_client
+        self.user_id = user_id
+        self.is_supervisor = is_supervisor
+        self._build(parent)
+        self._load_data()
+
+    def _build(self, parent: tk.Widget) -> None:
+        style = ttk.Style()
+        apply_treeview_style(style)
+        style.configure("TNotebook", background="#ffffff")
+        style.configure("TNotebook.Tab", background="#f0f0f0", padding=[10, 5])
+        style.map("TNotebook.Tab", background=[("selected", "#ffffff"), ("active", "#e8e8e8")])
+        container = tk.Frame(parent, bg=SURFACE_BG)
+        container.pack(fill=tk.BOTH, expand=True)
+
+        shell = tk.Frame(container, bg=SURFACE_BG)
+        shell.pack(fill=tk.BOTH, expand=True, padx=PAGE_PAD_X, pady=PAGE_PAD_Y)
+
+        # Header
+        header_frame = tk.Frame(shell, bg=SURFACE_BG)
+        header_frame.pack(fill=tk.X, pady=(4, 18))
+
+        title = tk.Label(
+            header_frame,
+            text="Аналитическая панель",
+            font=FONT_PAGE_TITLE,
+            bg=SURFACE_BG,
+            fg=ACCENT_PRIMARY_DARK,
+        )
+        title.pack(side=tk.LEFT)
+
+        button_frame = tk.Frame(header_frame, bg=SURFACE_BG)
+        button_frame.pack(side=tk.RIGHT)
+
+        RoundedButton(
+            button_frame,
+            text="📊 ЭКСПОРТ ВСЁ",
+            command=self._export_comprehensive_analytics_csv,
+            width=140,
+            height=BUTTON_HEIGHT,
+            radius=BUTTON_RADIUS,
+            border_color=BORDER_COLOR,
+            border_width=1,
+            font=FONT_BUTTON,
+        ).pack(side=tk.LEFT, padx=(0, CONTROL_GAP))
+
+        RoundedButton(
+            button_frame,
+            text="📄 ЭКСПОРТ PDF",
+            command=self._export_pdf,
+            width=140,
+            height=BUTTON_HEIGHT,
+            radius=BUTTON_RADIUS,
+            border_color=BORDER_COLOR,
+            border_width=1,
+            font=FONT_BUTTON,
+        ).pack(side=tk.LEFT)
+
+        # Date filter controls
+        self._build_filter_controls(shell)
+
+        # Summary cards
+        self._build_summary_cards(shell)
+
+        # Content area with notebook for different analytics views
+        self.notebook = ttk.Notebook(shell)
+        self.notebook.pack(fill=tk.BOTH, expand=True, pady=(16, 0))
+
+        # Tab 1: Hiring Funnel
+        self.funnel_frame = tk.Frame(self.notebook, bg=CARD_BG)
+        self.notebook.add(self.funnel_frame, text="Воронка найма")
+        self._build_funnel_tab(self.funnel_frame)
+
+        # Tab 2: Manager KPIs
+        self.kpi_frame = tk.Frame(self.notebook, bg=CARD_BG)
+        self.notebook.add(self.kpi_frame, text="KPI менеджеров")
+        self._build_kpi_tab(self.kpi_frame)
+
+        # Tab 3: Hiring Speed
+        self.speed_frame = tk.Frame(self.notebook, bg=CARD_BG)
+        self.notebook.add(self.speed_frame, text="Скорость найма")
+        self._build_speed_tab(self.speed_frame)
+
+    def _build_filter_controls(self, parent: tk.Widget) -> None:
+        """Build date filter controls."""
+        pass
+
+    def _build_summary_cards(self, parent: tk.Widget) -> None:
+        """Build summary cards with key metrics."""
+        cards_frame = tk.Frame(parent, bg=SURFACE_BG)
+        cards_frame.pack(fill=tk.X, pady=(0, 16))
+
+        self.summary_labels = {}
+
+        card_configs = [
+            ("Всего в воронке", "total_in_pipeline", "#4f46e5"),
+            ("Нанятых", "hired", "#10b981"),
+            ("За месяц", "this_month_total", "#f59e0b"),
+            ("Конверсия", "conversion_rate", "#8b5cf6"),
+            ("Спарсировано", "total_parsed", "#ec4899"),
+            ("Уникальных", "unique_candidates", "#06b6d4"),
+        ]
+
+        for i, (title, key, color) in enumerate(card_configs):
+            card = tk.Frame(cards_frame, bg=CARD_BG, relief="solid", borderwidth=1)
+            card.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0 if i == 0 else 8, 0 if i == len(card_configs) - 1 else 8), ipady=12)
+
+            tk.Label(
+                card,
+                text=title,
+                font=("Segoe UI", 10),
+                bg=CARD_BG,
+                fg=TEXT_SECONDARY,
+            ).pack(pady=(8, 4))
+
+            value_label = tk.Label(
+                card,
+                text="-",
+                font=("Segoe UI", 20, "bold"),
+                bg=CARD_BG,
+                fg=color,
+            )
+            value_label.pack(pady=(0, 8))
+            self.summary_labels[key] = value_label
+
+    def _build_funnel_tab(self, parent: tk.Widget) -> None:
+        """Build hiring funnel visualization."""
+        # Controls
+        controls_frame = tk.Frame(parent, bg=CARD_BG)
+        controls_frame.pack(fill=tk.X, padx=SECTION_PAD_X, pady=SECTION_PAD_Y)
+
+        RoundedButton(
+            controls_frame,
+            text="ОБНОВИТЬ",
+            command=self._load_funnel_data,
+            width=120,
+            height=BUTTON_HEIGHT,
+            radius=BUTTON_RADIUS,
+            border_color=BORDER_COLOR,
+            border_width=1,
+            font=FONT_BUTTON,
+        ).pack(side=tk.LEFT, padx=(0, CONTROL_GAP))
+
+        RoundedButton(
+            controls_frame,
+            text="📊 ЭКСПОРТ CSV",
+            command=self._export_funnel_csv,
+            width=140,
+            height=BUTTON_HEIGHT,
+            radius=BUTTON_RADIUS,
+            border_color=BORDER_COLOR,
+            border_width=1,
+            font=FONT_BUTTON,
+        ).pack(side=tk.LEFT)
+
+        # Table
+        table_frame = tk.Frame(parent, bg=CARD_BG)
+        table_frame.pack(fill=tk.BOTH, expand=True, padx=SECTION_PAD_X, pady=(0, TABLE_PAD_BOTTOM))
+
+        tree_scroll_y = ttk.Scrollbar(table_frame)
+        tree_scroll_y.pack(side=tk.RIGHT, fill=tk.Y)
+
+        columns = ("stage", "count", "percentage")
+        
+        self.funnel_tree = ttk.Treeview(
+            table_frame,
+            columns=columns,
+            show="headings",
+            yscrollcommand=tree_scroll_y.set,
+        )
+        
+        self.funnel_tree.heading("stage", text="Этап")
+        self.funnel_tree.heading("count", text="Количество")
+        self.funnel_tree.heading("percentage", text="% от общего")
+
+        self.funnel_tree.column("stage", width=200, anchor=tk.W)
+        self.funnel_tree.column("count", width=120, anchor=tk.CENTER)
+        self.funnel_tree.column("percentage", width=120, anchor=tk.CENTER)
+
+        self.funnel_tree.pack(fill=tk.BOTH, expand=True)
+        tree_scroll_y.config(command=self.funnel_tree.yview)
+
+    def _build_kpi_tab(self, parent: tk.Widget) -> None:
+        """Build manager KPIs table."""
+        # Controls
+        controls_frame = tk.Frame(parent, bg=CARD_BG)
+        controls_frame.pack(fill=tk.X, padx=SECTION_PAD_X, pady=SECTION_PAD_Y)
+
+        RoundedButton(
+            controls_frame,
+            text="ОБНОВИТЬ",
+            command=self._load_kpi_data,
+            width=120,
+            height=BUTTON_HEIGHT,
+            radius=BUTTON_RADIUS,
+            border_color=BORDER_COLOR,
+            border_width=1,
+            font=FONT_BUTTON,
+        ).pack(side=tk.LEFT, padx=(0, CONTROL_GAP))
+
+        RoundedButton(
+            controls_frame,
+            text="📊 ЭКСПОРТ CSV",
+            command=self._export_kpi_csv,
+            width=140,
+            height=BUTTON_HEIGHT,
+            radius=BUTTON_RADIUS,
+            border_color=BORDER_COLOR,
+            border_width=1,
+            font=FONT_BUTTON,
+        ).pack(side=tk.LEFT)
+
+        # Table
+        table_frame = tk.Frame(parent, bg=CARD_BG)
+        table_frame.pack(fill=tk.BOTH, expand=True, padx=SECTION_PAD_X, pady=(0, TABLE_PAD_BOTTOM))
+
+        tree_scroll_y = ttk.Scrollbar(table_frame)
+        tree_scroll_y.pack(side=tk.RIGHT, fill=tk.Y)
+        tree_scroll_x = ttk.Scrollbar(table_frame, orient=tk.HORIZONTAL)
+        tree_scroll_x.pack(side=tk.BOTTOM, fill=tk.X)
+
+        columns = ("manager", "total", "hired", "conversion")
+        
+        self.kpi_tree = ttk.Treeview(
+            table_frame,
+            columns=columns,
+            show="headings",
+            yscrollcommand=tree_scroll_y.set,
+            xscrollcommand=tree_scroll_x.set,
+        )
+        
+        self.kpi_tree.heading("manager", text="Менеджер")
+        self.kpi_tree.heading("total", text="Всего кандидатов")
+        self.kpi_tree.heading("hired", text="Нанятых")
+        self.kpi_tree.heading("conversion", text="Конверсия (%)")
+
+        self.kpi_tree.column("manager", width=200, anchor=tk.W)
+        self.kpi_tree.column("total", width=120, anchor=tk.CENTER)
+        self.kpi_tree.column("hired", width=100, anchor=tk.CENTER)
+        self.kpi_tree.column("conversion", width=120, anchor=tk.CENTER)
+
+        self.kpi_tree.pack(fill=tk.BOTH, expand=True)
+        tree_scroll_y.config(command=self.kpi_tree.yview)
+        tree_scroll_x.config(command=self.kpi_tree.xview)
+
+    def _build_speed_tab(self, parent: tk.Widget) -> None:
+        """Build hiring speed table."""
+        # Controls
+        controls_frame = tk.Frame(parent, bg=CARD_BG)
+        controls_frame.pack(fill=tk.X, padx=SECTION_PAD_X, pady=SECTION_PAD_Y)
+
+        RoundedButton(
+            controls_frame,
+            text="ОБНОВИТЬ",
+            command=self._load_speed_data,
+            width=120,
+            height=BUTTON_HEIGHT,
+            radius=BUTTON_RADIUS,
+            border_color=BORDER_COLOR,
+            border_width=1,
+            font=FONT_BUTTON,
+        ).pack(side=tk.LEFT, padx=(0, CONTROL_GAP))
+
+        RoundedButton(
+            controls_frame,
+            text="📊 ЭКСПОРТ CSV",
+            command=self._export_speed_csv,
+            width=140,
+            height=BUTTON_HEIGHT,
+            radius=BUTTON_RADIUS,
+            border_color=BORDER_COLOR,
+            border_width=1,
+            font=FONT_BUTTON,
+        ).pack(side=tk.LEFT)
+
+        # Table
+        table_frame = tk.Frame(parent, bg=CARD_BG)
+        table_frame.pack(fill=tk.BOTH, expand=True, padx=SECTION_PAD_X, pady=(0, TABLE_PAD_BOTTOM))
+
+        tree_scroll_y = ttk.Scrollbar(table_frame)
+        tree_scroll_y.pack(side=tk.RIGHT, fill=tk.Y)
+        tree_scroll_x = ttk.Scrollbar(table_frame, orient=tk.HORIZONTAL)
+        tree_scroll_x.pack(side=tk.BOTTOM, fill=tk.X)
+
+        columns = ("current_stage", "previous_stage", "avg_hours", "avg_days", "transitions")
+        
+        self.speed_tree = ttk.Treeview(
+            table_frame,
+            columns=columns,
+            show="headings",
+            yscrollcommand=tree_scroll_y.set,
+            xscrollcommand=tree_scroll_x.set,
+        )
+        
+        self.speed_tree.heading("current_stage", text="Текущий этап")
+        self.speed_tree.heading("previous_stage", text="Предыдущий этап")
+        self.speed_tree.heading("avg_hours", text="Среднее (часы)")
+        self.speed_tree.heading("avg_days", text="Среднее (дни)")
+        self.speed_tree.heading("transitions", text="Переходов")
+
+        self.speed_tree.column("current_stage", width=150, anchor=tk.W)
+        self.speed_tree.column("previous_stage", width=150, anchor=tk.W)
+        self.speed_tree.column("avg_hours", width=120, anchor=tk.CENTER)
+        self.speed_tree.column("avg_days", width=120, anchor=tk.CENTER)
+        self.speed_tree.column("transitions", width=100, anchor=tk.CENTER)
+
+        self.speed_tree.pack(fill=tk.BOTH, expand=True)
+        tree_scroll_y.config(command=self.speed_tree.yview)
+        tree_scroll_x.config(command=self.speed_tree.xview)
+
+    def _get_date_range(self) -> tuple[Optional[str], Optional[str]]:
+        """Get start and end dates based on current filter."""
+        return None, None
+
+    def _load_data(self) -> None:
+        """Load all analytics data."""
+        self._load_summary()
+        self._load_funnel_data()
+        self._load_kpi_data()
+        self._load_speed_data()
+
+    def _load_summary(self) -> None:
+        """Load summary statistics."""
+        try:
+            start_date, end_date = self._get_date_range()
+
+            if start_date or end_date:
+                # Get custom range summary
+                funnel_data = self.db_client.get_analytics_by_date_range(start_date, end_date)
+                total = sum(row.get("candidates_count", 0) for row in funnel_data)
+                hired = next((row.get("candidates_count", 0) for row in funnel_data if row.get("stage_name") == "Нанят"), 0)
+                conversion = round((hired / total * 100) if total > 0 else 0, 2)
+
+                self.summary_labels["total_in_pipeline"].config(text=str(total))
+                self.summary_labels["hired"].config(text=str(hired))
+                self.summary_labels["this_month_total"].config(text=str(total))
+                self.summary_labels["conversion_rate"].config(text=f"{conversion}%")
+            else:
+                # Get overall summary
+                summary = self.db_client.get_dashboard_summary()
+                self.summary_labels["total_in_pipeline"].config(text=str(summary.get("total_in_pipeline", 0)))
+                self.summary_labels["hired"].config(text=str(summary.get("hired", 0)))
+                self.summary_labels["this_month_total"].config(text=str(summary.get("this_month_total", 0)))
+                conversion = summary.get("overall_conversion_rate", 0) or 0
+                self.summary_labels["conversion_rate"].config(text=f"{conversion}%")
+
+            # Load parsing statistics
+            parsing_stats = self.db_client.get_parsing_statistics()
+            self.summary_labels["total_parsed"].config(text=str(parsing_stats.get("total_parsed", 0)))
+            self.summary_labels["unique_candidates"].config(text=str(parsing_stats.get("unique_candidates", 0)))
+        except Exception as e:
+            print(f"Error loading summary: {e}")
+
+    def _load_funnel_data(self) -> None:
+        """Load hiring funnel data."""
+        try:
+            for item in self.funnel_tree.get_children():
+                self.funnel_tree.delete(item)
+            
+            start_date, end_date = self._get_date_range()
+            funnel_data = self.db_client.get_analytics_by_date_range(start_date, end_date)
+            
+            total = sum(row.get("candidates_count", 0) for row in funnel_data)
+            
+            for row in funnel_data:
+                count = row.get("candidates_count", 0)
+                percentage = round((count / total * 100) if total > 0 else 0, 2)
+                
+                self.funnel_tree.insert(
+                    "",
+                    tk.END,
+                    values=(
+                        row.get("stage_name", ""),
+                        count,
+                        f"{percentage}%"
+                    )
+                )
+        except Exception as e:
+            print(f"Error loading funnel data: {e}")
+
+    def _load_kpi_data(self) -> None:
+        """Load manager KPIs data."""
+        try:
+            for item in self.kpi_tree.get_children():
+                self.kpi_tree.delete(item)
+            
+            start_date, end_date = self._get_date_range()
+            
+            # If supervisor, show all managers; otherwise show only own
+            manager_id = None if self.is_supervisor else self.user_id
+            kpi_data = self.db_client.get_manager_kpis(manager_id, start_date, end_date)
+            
+            for row in kpi_data:
+                conversion = row.get("conversion_rate_percent", 0) or 0
+                
+                self.kpi_tree.insert(
+                    "",
+                    tk.END,
+                    values=(
+                        row.get("manager_name", ""),
+                        row.get("total_candidates", 0),
+                        row.get("hired_candidates", 0),
+                        f"{conversion}%"
+                    )
+                )
+        except Exception as e:
+            print(f"Error loading KPI data: {e}")
+
+    def _load_speed_data(self) -> None:
+        """Load hiring speed data."""
+        try:
+            for item in self.speed_tree.get_children():
+                self.speed_tree.delete(item)
+            
+            speed_data = self.db_client.get_hiring_speed()
+            
+            for row in speed_data:
+                self.speed_tree.insert(
+                    "",
+                    tk.END,
+                    values=(
+                        row.get("current_stage_name", ""),
+                        row.get("previous_stage_name", ""),
+                        row.get("avg_hours_in_stage", 0),
+                        row.get("avg_days_in_stage", 0),
+                        row.get("transition_count", 0)
+                    )
+                )
+        except Exception as e:
+            print(f"Error loading speed data: {e}")
+
+    def winfo_exists(self) -> bool:
+        """Check if the widget still exists in Tkinter."""
+        try:
+            return self.notebook.winfo_exists()
+        except tk.TclError:
+            return False
+
+    def _export_pdf(self) -> None:
+        """Export analytics data to PDF."""
+        try:
+            # Ask for save location
+            file_path = filedialog.asksaveasfilename(
+                defaultextension=".pdf",
+                filetypes=[("PDF files", "*.pdf")],
+                initialfile=f"analytics_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+            )
+            
+            if not file_path:
+                return
+            
+            # Create PDF
+            doc = SimpleDocTemplate(
+                file_path,
+                pagesize=A4,
+                rightMargin=72,
+                leftMargin=72,
+                topMargin=72,
+                bottomMargin=18
+            )
+            story = []
+            styles = getSampleStyleSheet()
+            
+            # Register Russian font (Arial is standard on Windows and supports Cyrillic)
+            try:
+                pdfmetrics.registerFont(TTFont('Arial', 'C:\\Windows\\Fonts\\arial.ttf'))
+                pdfmetrics.registerFont(TTFont('Arial-Bold', 'C:\\Windows\\Fonts\\arialbd.ttf'))
+                font_name = 'Arial'
+                font_bold = 'Arial-Bold'
+            except:
+                # Fallback to default if Arial not found
+                font_name = 'Helvetica'
+                font_bold = 'Helvetica-Bold'
+            
+            # Custom styles
+            title_style = styles['Title']
+            title_style.fontName = font_bold
+            title_style.fontSize = 18
+            title_style.textColor = colors.HexColor('#1f2937')
+            
+            heading_style = styles['Heading2']
+            heading_style.fontName = font_bold
+            heading_style.fontSize = 14
+            heading_style.textColor = colors.HexColor('#4f46e5')
+            
+            normal_style = styles['Normal']
+            normal_style.fontName = font_name
+            normal_style.fontSize = 11
+            normal_style.textColor = colors.HexColor('#374151')
+            
+            # Title
+            title = Paragraph("ОТЧЁТ ПО АНАЛИТИКЕ HR", title_style)
+            story.append(title)
+            story.append(Spacer(1, 0.2 * inch))
+            
+            # Date
+            date_para = Paragraph(f"Дата формирования отчёта: {datetime.now().strftime('%d.%m.%Y %H:%M')}", normal_style)
+            story.append(date_para)
+            story.append(Spacer(1, 0.3 * inch))
+            
+            # Divider line
+            from reportlab.platypus import Table
+            hr_table = Table([['']], colWidths=[7.5 * inch], rowHeights=[1])
+            hr_table.setStyle(TableStyle([
+                ('LINEABOVE', (0, 0), (-1, 0), 1, colors.HexColor('#e5e7eb')),
+                ('LINEBELOW', (0, 0), (-1, 0), 1, colors.HexColor('#e5e7eb')),
+            ]))
+            story.append(hr_table)
+            story.append(Spacer(1, 0.3 * inch))
+            
+            # Summary section
+            summary_title = Paragraph("1. СВОДНЫЕ ПОКАЗАТЕЛИ", heading_style)
+            story.append(summary_title)
+            story.append(Spacer(1, 0.1 * inch))
+            
+            # Get current data
+            summary = self.db_client.get_dashboard_summary()
+            parsing_stats = self.db_client.get_parsing_statistics()
+            
+            summary_data = [
+                ["Показатель", "Значение"],
+                ["Всего кандидатов в воронке", str(summary.get("total_in_pipeline", 0))],
+                ["Количество нанятых", str(summary.get("hired", 0))],
+                ["Кандидатов за текущий месяц", str(summary.get("this_month_total", 0))],
+                ["Общий процент конверсии", f"{summary.get('overall_conversion_rate', 0) or 0}%"],
+                ["Всего спарсировано кандидатов", str(parsing_stats.get("total_parsed", 0))],
+                ["Уникальных кандидатов", str(parsing_stats.get("unique_candidates", 0))],
+                ["Количество дубликатов", str(parsing_stats.get("duplicates", 0))],
+            ]
+
+            summary_table = Table(summary_data, colWidths=[4 * inch, 1.5 * inch])
+            summary_table.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (1, 0), colors.HexColor('#4f46e5')),
+                ('TEXTCOLOR', (0, 0), (1, 0), colors.white),
+                ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('FONTNAME', (0, 0), (-1, 0), font_bold),
+                ('FONTSIZE', (0, 0), (-1, 0), 11),
+                ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
+                ('TOPPADDING', (0, 0), (-1, 0), 12),
+                ('LEFTPADDING', (0, 0), (-1, -1), 8),
+                ('RIGHTPADDING', (0, 0), (-1, -1), 8),
+                ('BACKGROUND', (0, 1), (-1, -1), colors.white),
+                ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#e5e7eb')),
+                ('FONTNAME', (0, 1), (-1, -1), font_name),
+                ('FONTSIZE', (0, 1), (-1, -1), 10),
+            ]))
+            story.append(summary_table)
+            story.append(Spacer(1, 0.4 * inch))
+            
+            # Funnel section
+            funnel_title = Paragraph("2. ВОРОНКА НАЙМА", heading_style)
+            story.append(funnel_title)
+            story.append(Spacer(1, 0.1 * inch))
+            
+            funnel_data = self.db_client.get_hiring_funnel_stats()
+            funnel_table_data = [["Этап воронки", "Количество кандидатов"]]
+            for row in funnel_data:
+                funnel_table_data.append([row.get("stage_name", ""), str(row.get("candidates_count", 0))])
+            
+            funnel_table = Table(funnel_table_data, colWidths=[4 * inch, 1.5 * inch])
+            funnel_table.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (1, 0), colors.HexColor('#10b981')),
+                ('TEXTCOLOR', (0, 0), (1, 0), colors.white),
+                ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('FONTNAME', (0, 0), (-1, 0), font_bold),
+                ('FONTSIZE', (0, 0), (-1, 0), 11),
+                ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
+                ('TOPPADDING', (0, 0), (-1, 0), 12),
+                ('LEFTPADDING', (0, 0), (-1, -1), 8),
+                ('RIGHTPADDING', (0, 0), (-1, -1), 8),
+                ('BACKGROUND', (0, 1), (-1, -1), colors.white),
+                ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#e5e7eb')),
+                ('FONTNAME', (0, 1), (-1, -1), font_name),
+                ('FONTSIZE', (0, 1), (-1, -1), 10),
+            ]))
+            story.append(funnel_table)
+            story.append(Spacer(1, 0.4 * inch))
+            
+            # Manager KPIs section
+            kpi_title = Paragraph("3. ПОКАЗАТЕЛИ ЭФФЕКТИВНОСТИ МЕНЕДЖЕРОВ", heading_style)
+            story.append(kpi_title)
+            story.append(Spacer(1, 0.1 * inch))
+            
+            manager_id = None if self.is_supervisor else self.user_id
+            kpi_data = self.db_client.get_manager_kpis(manager_id)
+            
+            if kpi_data:
+                kpi_table_data = [["ФИО менеджера", "Всего кандидатов", "Нанято", "Конверсия"]]
+                for row in kpi_data:
+                    conversion = row.get("conversion_rate_percent", 0) or 0
+                    kpi_table_data.append([
+                        row.get("manager_name", ""),
+                        str(row.get("total_candidates", 0)),
+                        str(row.get("hired_candidates", 0)),
+                        f"{conversion}%"
+                    ])
+                
+                kpi_table = Table(kpi_table_data, colWidths=[3 * inch, 1.2 * inch, 1 * inch, 1 * inch])
+                kpi_table.setStyle(TableStyle([
+                    ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#f59e0b')),
+                    ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+                    ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
+                    ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                    ('FONTNAME', (0, 0), (-1, 0), font_bold),
+                    ('FONTSIZE', (0, 0), (-1, 0), 11),
+                    ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
+                    ('TOPPADDING', (0, 0), (-1, 0), 12),
+                    ('LEFTPADDING', (0, 0), (-1, -1), 8),
+                    ('RIGHTPADDING', (0, 0), (-1, -1), 8),
+                    ('BACKGROUND', (0, 1), (-1, -1), colors.white),
+                    ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#e5e7eb')),
+                    ('FONTNAME', (0, 1), (-1, -1), font_name),
+                    ('FONTSIZE', (0, 1), (-1, -1), 10),
+                ]))
+                story.append(kpi_table)
+            else:
+                story.append(Paragraph("Данные отсутствуют", normal_style))
+            
+            # Footer
+            story.append(Spacer(1, 0.5 * inch))
+            hr_table_footer = Table([['']], colWidths=[7.5 * inch], rowHeights=[1])
+            hr_table_footer.setStyle(TableStyle([
+                ('LINEABOVE', (0, 0), (-1, 0), 1, colors.HexColor('#e5e7eb')),
+                ('LINEBELOW', (0, 0), (-1, 0), 1, colors.HexColor('#e5e7eb')),
+            ]))
+            story.append(hr_table_footer)
+            story.append(Spacer(1, 0.1 * inch))
+            footer = Paragraph("Отчёт сформирован автоматически системой HR Department", normal_style)
+            story.append(footer)
+            
+            # Build PDF
+            doc.build(story)
+            messagebox.showinfo("Успех", f"PDF отчёт сохранён:\n{file_path}")
+            
+        except Exception as e:
+            messagebox.showerror("Ошибка", f"Не удалось создать PDF:\n{e}")
+            print(f"Error exporting PDF: {e}")
+
+    def _export_funnel_csv(self) -> None:
+        """Export hiring funnel data to CSV with full database details."""
+        try:
+            # Get full data from database
+            manager_id = None if self.is_supervisor else self.user_id
+            funnel_data = self.db_client.get_hiring_funnel(manager_id, self.is_supervisor)
+            
+            if not funnel_data:
+                messagebox.showwarning("Предупреждение", "Нет данных для экспорта")
+                return
+            
+            # Create DataFrame with all fields
+            df = pd.DataFrame(funnel_data)
+            
+            # Rename columns to Russian for better readability
+            column_mapping = {
+                'pipeline_id': 'ID записи',
+                'vacancy_id': 'ID вакансии',
+                'manager_id': 'ID менеджера',
+                'stage_id': 'ID этапа',
+                'employee_id': 'ID сотрудника',
+                'comments': 'Комментарии',
+                'updated_at': 'Обновлено',
+                'candidate_first_name': 'Имя кандидата',
+                'candidate_last_name': 'Фамилия кандидата',
+                'candidate_middle_name': 'Отчество кандидата',
+                'candidate_full_name': 'ФИО кандидата',
+                'vacancy_title': 'Должность',
+                'candidate_city': 'Город',
+                'candidate_age': 'Возраст',
+                'candidate_gender': 'Пол',
+                'candidate_education': 'Образование',
+                'candidate_experience': 'Опыт (месяцы)',
+                'candidate_employment_form': 'Форма занятости',
+                'candidate_work_format': 'Формат работы',
+                'stage_name': 'Этап',
+                'stage_order': 'Порядок этапа',
+                'manager_last_name': 'Фамилия менеджера',
+                'manager_first_name': 'Имя менеджера',
+                'manager_email': 'Email менеджера'
+            }
+            
+            df = df.rename(columns=column_mapping)
+            
+            # Reorder columns for better readability
+            preferred_order = [
+                'ID записи', 'ФИО кандидата', 'Должность', 'Город', 'Возраст', 'Пол',
+                'Образование', 'Опыт (месяцы)', 'Форма занятости', 'Формат работы',
+                'Этап', 'Порядок этапа', 'Фамилия менеджера', 'Имя менеджера',
+                'Email менеджера', 'Комментарии', 'Обновлено'
+            ]
+            
+            # Filter only columns that exist in DataFrame
+            existing_columns = [col for col in preferred_order if col in df.columns]
+            df = df[existing_columns]
+            
+            # Ask for save location
+            file_path = filedialog.asksaveasfilename(
+                defaultextension=".csv",
+                filetypes=[("CSV files", "*.csv")],
+                initialfile=f"Report_Funnel_Full_{datetime.now().strftime('%Y-%m-%d')}.csv"
+            )
+            
+            if not file_path:
+                return
+            
+            # Save to CSV
+            df.to_csv(file_path, index=False, encoding='utf-8-sig')
+            messagebox.showinfo("Успех", f"CSV файл сохранён:\n{file_path}\n\nЗаписей: {len(df)}")
+            
+        except PermissionError:
+            messagebox.showerror("Ошибка", "Файл открыт в другой программе или нет прав на запись. Закройте файл и попробуйте снова.")
+        except Exception as e:
+            messagebox.showerror("Ошибка", f"Не удалось экспортировать данные:\n{e}")
+            print(f"Error exporting funnel CSV: {e}")
+
+    def _export_kpi_csv(self) -> None:
+        """Export manager KPIs data to CSV with full database details."""
+        try:
+            # Get full data from database with date filter
+            start_date, end_date = self._get_date_range()
+            manager_id = None if self.is_supervisor else self.user_id
+            kpi_data = self.db_client.get_manager_kpis(manager_id, start_date, end_date)
+            
+            if not kpi_data:
+                messagebox.showwarning("Предупреждение", "Нет данных для экспорта")
+                return
+            
+            # Create DataFrame with all fields
+            df = pd.DataFrame(kpi_data)
+            
+            # Rename columns to Russian for better readability
+            column_mapping = {
+                'manager_id': 'ID менеджера',
+                'manager_name': 'ФИО менеджера',
+                'manager_email': 'Email менеджера',
+                'total_candidates': 'Всего кандидатов',
+                'hired_candidates': 'Нанятых',
+                'conversion_rate_percent': 'Конверсия (%)'
+            }
+            
+            df = df.rename(columns=column_mapping)
+            
+            # Reorder columns for better readability
+            preferred_order = [
+                'ID менеджера', 'ФИО менеджера', 'Email менеджера',
+                'Всего кандидатов', 'Нанятых', 'Конверсия (%)'
+            ]
+            
+            # Filter only columns that exist in DataFrame
+            existing_columns = [col for col in preferred_order if col in df.columns]
+            df = df[existing_columns]
+            
+            # Ask for save location
+            file_path = filedialog.asksaveasfilename(
+                defaultextension=".csv",
+                filetypes=[("CSV files", "*.csv")],
+                initialfile=f"Report_KPI_Full_{datetime.now().strftime('%Y-%m-%d')}.csv"
+            )
+            
+            if not file_path:
+                return
+            
+            # Save to CSV
+            df.to_csv(file_path, index=False, encoding='utf-8-sig')
+            messagebox.showinfo("Успех", f"CSV файл сохранён:\n{file_path}\n\nЗаписей: {len(df)}")
+            
+        except PermissionError:
+            messagebox.showerror("Ошибка", "Файл открыт в другой программе или нет прав на запись. Закройте файл и попробуйте снова.")
+        except Exception as e:
+            messagebox.showerror("Ошибка", f"Не удалось экспортировать данные:\n{e}")
+            print(f"Error exporting KPI CSV: {e}")
+
+    def _export_speed_csv(self) -> None:
+        """Export hiring speed data to CSV with full database details."""
+        try:
+            # Get full data from database
+            speed_data = self.db_client.get_hiring_speed()
+            
+            if not speed_data:
+                messagebox.showwarning("Предупреждение", "Нет данных для экспорта")
+                return
+            
+            # Create DataFrame with all fields
+            df = pd.DataFrame(speed_data)
+            
+            # Rename columns to Russian for better readability
+            column_mapping = {
+                'current_stage_id': 'ID текущего этапа',
+                'current_stage_name': 'Текущий этап',
+                'previous_stage_id': 'ID предыдущего этапа',
+                'previous_stage_name': 'Предыдущий этап',
+                'avg_hours_in_stage': 'Среднее время (часы)',
+                'avg_days_in_stage': 'Среднее время (дни)',
+                'transition_count': 'Количество переходов'
+            }
+            
+            df = df.rename(columns=column_mapping)
+            
+            # Reorder columns for better readability
+            preferred_order = [
+                'Текущий этап', 'ID текущего этапа', 'Предыдущий этап',
+                'ID предыдущего этапа', 'Среднее время (часы)',
+                'Среднее время (дни)', 'Количество переходов'
+            ]
+            
+            # Filter only columns that exist in DataFrame
+            existing_columns = [col for col in preferred_order if col in df.columns]
+            df = df[existing_columns]
+            
+            # Ask for save location
+            file_path = filedialog.asksaveasfilename(
+                defaultextension=".csv",
+                filetypes=[("CSV files", "*.csv")],
+                initialfile=f"Report_Speed_Full_{datetime.now().strftime('%Y-%m-%d')}.csv"
+            )
+            
+            if not file_path:
+                return
+            
+            # Save to CSV
+            df.to_csv(file_path, index=False, encoding='utf-8-sig')
+            messagebox.showinfo("Успех", f"CSV файл сохранён:\n{file_path}\n\nЗаписей: {len(df)}")
+            
+        except PermissionError:
+            messagebox.showerror("Ошибка", "Файл открыт в другой программе или нет прав на запись. Закройте файл и попробуйте снова.")
+        except Exception as e:
+            messagebox.showerror("Ошибка", f"Не удалось экспортировать данные:\n{e}")
+            print(f"Error exporting speed CSV: {e}")
+
+    def _export_comprehensive_analytics_csv(self) -> None:
+        """Export comprehensive analytics data from all database tables to CSV."""
+        try:
+            # Get all analytics data from database
+            start_date, end_date = self._get_date_range()
+            manager_id = None if self.is_supervisor else self.user_id
+            
+            # 1. Hiring funnel data
+            funnel_data = self.db_client.get_hiring_funnel(manager_id, self.is_supervisor)
+            
+            # 2. Manager KPIs
+            kpi_data = self.db_client.get_manager_kpis(manager_id, start_date, end_date)
+            
+            # 3. Hiring speed
+            speed_data = self.db_client.get_hiring_speed()
+            
+            # 4. Dashboard summary
+            summary = self.db_client.get_dashboard_summary()
+            
+            # 5. Parsing statistics
+            parsing_stats = self.db_client.get_parsing_statistics()
+            
+            # 6. Analytics by date range
+            analytics_by_date = self.db_client.get_analytics_by_date_range(start_date, end_date)
+            
+            # 7. Hiring funnel stats
+            funnel_stats = self.db_client.get_hiring_funnel_stats()
+            
+            # Create a single Excel-like CSV with multiple sheets (using separate CSV files)
+            # For simplicity, we'll create a directory with multiple CSV files
+            
+            # Ask for save directory
+            directory = filedialog.askdirectory(
+                title="Выберите папку для сохранения аналитики"
+            )
+            
+            if not directory:
+                return
+            
+            # Export each dataset to a separate CSV file
+            export_results = []
+            
+            # 1. Hiring funnel
+            if funnel_data:
+                df_funnel = pd.DataFrame(funnel_data)
+                funnel_mapping = {
+                    'pipeline_id': 'ID записи', 'vacancy_id': 'ID вакансии', 'manager_id': 'ID менеджера',
+                    'stage_id': 'ID этапа', 'employee_id': 'ID сотрудника', 'comments': 'Комментарии',
+                    'updated_at': 'Обновлено', 'candidate_first_name': 'Имя кандидата',
+                    'candidate_last_name': 'Фамилия кандидата', 'candidate_middle_name': 'Отчество кандидата',
+                    'candidate_full_name': 'ФИО кандидата', 'vacancy_title': 'Должность',
+                    'candidate_city': 'Город', 'candidate_age': 'Возраст', 'candidate_gender': 'Пол',
+                    'candidate_education': 'Образование', 'candidate_experience': 'Опыт (месяцы)',
+                    'candidate_employment_form': 'Форма занятости', 'candidate_work_format': 'Формат работы',
+                    'stage_name': 'Этап', 'stage_order': 'Порядок этапа',
+                    'manager_last_name': 'Фамилия менеджера', 'manager_first_name': 'Имя менеджера',
+                    'manager_email': 'Email менеджера'
+                }
+                df_funnel = df_funnel.rename(columns=funnel_mapping)
+                funnel_path = f"{directory}/01_Воронка_найма_{datetime.now().strftime('%Y-%m-%d')}.csv"
+                df_funnel.to_csv(funnel_path, index=False, encoding='utf-8-sig')
+                export_results.append(f"Воронка найма: {len(df_funnel)} записей")
+            
+            # 2. Manager KPIs
+            if kpi_data:
+                df_kpi = pd.DataFrame(kpi_data)
+                kpi_mapping = {
+                    'manager_id': 'ID менеджера', 'manager_name': 'ФИО менеджера',
+                    'manager_email': 'Email менеджера', 'total_candidates': 'Всего кандидатов',
+                    'hired_candidates': 'Нанятых', 'conversion_rate_percent': 'Конверсия (%)'
+                }
+                df_kpi = df_kpi.rename(columns=kpi_mapping)
+                kpi_path = f"{directory}/02_KPI_менеджеров_{datetime.now().strftime('%Y-%m-%d')}.csv"
+                df_kpi.to_csv(kpi_path, index=False, encoding='utf-8-sig')
+                export_results.append(f"KPI менеджеров: {len(df_kpi)} записей")
+            
+            # 3. Hiring speed
+            if speed_data:
+                df_speed = pd.DataFrame(speed_data)
+                speed_mapping = {
+                    'current_stage_id': 'ID текущего этапа', 'current_stage_name': 'Текущий этап',
+                    'previous_stage_id': 'ID предыдущего этапа', 'previous_stage_name': 'Предыдущий этап',
+                    'avg_hours_in_stage': 'Среднее время (часы)', 'avg_days_in_stage': 'Среднее время (дни)',
+                    'transition_count': 'Количество переходов'
+                }
+                df_speed = df_speed.rename(columns=speed_mapping)
+                speed_path = f"{directory}/03_Скорость_найма_{datetime.now().strftime('%Y-%m-%d')}.csv"
+                df_speed.to_csv(speed_path, index=False, encoding='utf-8-sig')
+                export_results.append(f"Скорость найма: {len(df_speed)} записей")
+            
+            # 4. Dashboard summary
+            if summary:
+                df_summary = pd.DataFrame([summary])
+                summary_mapping = {
+                    'new_candidates': 'Новых кандидатов', 'under_review': 'На рассмотрении',
+                    'interview': 'На собеседовании', 'hired': 'Нанятых', 'rejected': 'Отклонённых',
+                    'total_in_pipeline': 'Всего в воронке', 'this_month_total': 'За этот месяц',
+                    'this_month_hired': 'Нанято за месяц', 'overall_conversion_rate': 'Общая конверсия (%)'
+                }
+                df_summary = df_summary.rename(columns=summary_mapping)
+                summary_path = f"{directory}/04_Сводные_показатели_{datetime.now().strftime('%Y-%m-%d')}.csv"
+                df_summary.to_csv(summary_path, index=False, encoding='utf-8-sig')
+                export_results.append(f"Сводные показатели: 1 запись")
+            
+            # 5. Parsing statistics
+            if parsing_stats:
+                df_parsing = pd.DataFrame([parsing_stats])
+                parsing_mapping = {
+                    'total_parsed': 'Всего спарсировано', 'unique_candidates': 'Уникальных кандидатов',
+                    'in_pipeline': 'В воронке найма', 'duplicates': 'Дубликатов'
+                }
+                df_parsing = df_parsing.rename(columns=parsing_mapping)
+                parsing_path = f"{directory}/05_Статистика_парсинга_{datetime.now().strftime('%Y-%m-%d')}.csv"
+                df_parsing.to_csv(parsing_path, index=False, encoding='utf-8-sig')
+                export_results.append(f"Статистика парсинга: 1 запись")
+            
+            # 6. Analytics by date range
+            if analytics_by_date:
+                df_analytics = pd.DataFrame(analytics_by_date)
+                analytics_mapping = {
+                    'stage_name': 'Этап', 'candidates_count': 'Количество кандидатов'
+                }
+                df_analytics = df_analytics.rename(columns=analytics_mapping)
+                analytics_path = f"{directory}/06_Аналитика_по_датам_{datetime.now().strftime('%Y-%m-%d')}.csv"
+                df_analytics.to_csv(analytics_path, index=False, encoding='utf-8-sig')
+                export_results.append(f"Аналитика по датам: {len(df_analytics)} записей")
+            
+            # 7. Hiring funnel stats
+            if funnel_stats:
+                df_funnel_stats = pd.DataFrame(funnel_stats)
+                funnel_stats_mapping = {
+                    'stage_name': 'Этап', 'stage_order': 'Порядок этапа', 'candidates_count': 'Количество кандидатов'
+                }
+                df_funnel_stats = df_funnel_stats.rename(columns=funnel_stats_mapping)
+                funnel_stats_path = f"{directory}/07_Статистика_воронки_{datetime.now().strftime('%Y-%m-%d')}.csv"
+                df_funnel_stats.to_csv(funnel_stats_path, index=False, encoding='utf-8-sig')
+                export_results.append(f"Статистика воронки: {len(df_funnel_stats)} записей")
+            
+            if export_results:
+                messagebox.showinfo(
+                    "Успех",
+                    f"Аналитика экспортирована в папку:\n{directory}\n\n"
+                    f"Создано файлов: {len(export_results)}\n\n" +
+                    "\n".join(export_results)
+                )
+            else:
+                messagebox.showwarning("Предупреждение", "Нет данных для экспорта")
+            
+        except PermissionError:
+            messagebox.showerror("Ошибка", "Нет прав на запись в выбранную папку. Выберите другую папку.")
+        except Exception as e:
+            messagebox.showerror("Ошибка", f"Не удалось экспортировать данные:\n{e}")
+            print(f"Error exporting comprehensive analytics: {e}")
